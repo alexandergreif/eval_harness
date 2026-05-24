@@ -1,9 +1,14 @@
-"""Tests for PromptEvalHarness and ToolAuditHarness (Phase 6)."""
+"""Tests for PromptEvalHarness and ToolAuditHarness (Phase 6 + GAP-FIX 2)."""
 from unittest.mock import MagicMock
 
 import pytest
 
-from llm_eval.optimizer.harness import PromptEvalHarness, ToolAuditHarness
+from llm_eval.optimizer.harness import (
+    PromptEvalHarness,
+    ToolAuditHarness,
+    _meets_min_info_density,
+)
+from llm_eval.optimizer.types import EvalScore
 from llm_eval.types import EvalDimensions, EvalMode, EvalResult, HallucinationRisk
 
 
@@ -61,12 +66,13 @@ def test_prompt_harness_creates_scratch_task_then_deletes_in_finally(monkeypatch
         cost_estimator=_StubCostEstimator(),
         bb_client=bb,
     )
-    score, cost = h.evaluate("variant prompt")
+    result = h.evaluate("variant prompt")
 
     bb.create_agent_task.assert_called_once_with(bot_id="bot-1", prompt="variant prompt")
     bb.delete_agent_task.assert_called_once_with("scratch-1")
-    assert score == pytest.approx(0.85)
-    assert cost == len("bot reply")
+    assert isinstance(result, EvalScore)
+    assert result.value == pytest.approx(0.85)
+    assert result.cb_cost == len("bot reply")
 
 
 def test_prompt_harness_deletes_task_even_on_eval_failure(monkeypatch):
@@ -126,9 +132,10 @@ def test_prompt_harness_averages_scores_and_sums_costs(monkeypatch):
         cost_estimator=_StubCostEstimator(),
         bb_client=bb,
     )
-    score, cost = h.evaluate("v")
-    assert score == pytest.approx(0.8)
-    assert cost == len("reply1") + len("reply22")
+    result = h.evaluate("v")
+    assert isinstance(result, EvalScore)
+    assert result.value == pytest.approx(0.8)
+    assert result.cb_cost == len("reply1") + len("reply22")
 
 
 # ---------------------------------------------------------------------------
@@ -140,12 +147,99 @@ def test_tool_audit_harness_uses_original_for_fidelity():
     judge = MagicMock()
     judge.run_shrink_prompt.return_value = "0.92"
 
+    # Candidate must preserve ≥80% of original's content tokens to reach the judge.
+    # Content tokens = 4+ char words minus stopwords.
+    original = "alpha beta gamma delta epsilon zeta theta iota kappa lambda"
+    candidate = "alpha beta gamma delta epsilon zeta theta iota kappa"  # 9 of 10 = 90%
+
     h = ToolAuditHarness(
-        original_description="A tool to send emails via SMTP.",
+        original_description=original,
         fidelity_judge=judge,
         aut_model="anthropic-claude-sonnet-4-6",
         cost_estimator=_StubCostEstimator(),
     )
-    score, cost = h.evaluate("Sends emails via SMTP.")
-    assert score == pytest.approx(0.92)
-    assert cost == len("Sends emails via SMTP.")
+    result = h.evaluate(candidate)
+    assert isinstance(result, EvalScore)
+    assert result.value == pytest.approx(0.92)
+    assert result.cb_cost == len(candidate)
+    judge.run_shrink_prompt.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# GAP-FIX 2 — Minimum info-density guard in ToolAuditHarness (Spec §5.3)
+# ---------------------------------------------------------------------------
+
+def test_min_info_density_rejects_empty():
+    """GAP-FIX 2a: empty candidate → EvalScore.value==0.0, metadata[failure]==min_info_density, judge NOT called."""
+    judge = MagicMock()
+    judge.run_shrink_prompt.return_value = "0.95"
+
+    original = "A tool to send emails via SMTP protocol with TLS encryption."
+    h = ToolAuditHarness(
+        original_description=original,
+        fidelity_judge=judge,
+        aut_model="m",
+        cost_estimator=_StubCostEstimator(),
+    )
+    result = h.evaluate("")
+    assert result.value == 0.0
+    assert result.metadata.get("failure") == "min_info_density"
+    judge.run_shrink_prompt.assert_not_called()
+
+
+def test_min_info_density_rejects_content_drop():
+    """GAP-FIX 2a: candidate 'does stuff' vs email/SMTP original → rejected, judge NOT called."""
+    judge = MagicMock()
+    judge.run_shrink_prompt.return_value = "0.95"
+
+    original = "A tool to send emails via SMTP protocol with authentication and TLS encryption."
+    candidate = "does stuff"  # almost no content token overlap with original
+
+    h = ToolAuditHarness(
+        original_description=original,
+        fidelity_judge=judge,
+        aut_model="m",
+        cost_estimator=_StubCostEstimator(),
+    )
+    result = h.evaluate(candidate)
+    assert result.value == 0.0
+    assert result.metadata.get("failure") == "min_info_density"
+    judge.run_shrink_prompt.assert_not_called()
+
+
+def test_min_info_density_accepts_synonym_preserved():
+    """GAP-FIX 2a: candidate preserves ≥80% of content → judge IS called."""
+    judge = MagicMock()
+    judge.run_shrink_prompt.return_value = "0.88"
+
+    # Use explicit content tokens to guarantee 90% overlap
+    original = "alpha beta gamma delta epsilon zeta theta iota kappa lambda"
+    candidate = "alpha beta gamma delta epsilon zeta theta iota kappa"  # 9 of 10 = 90%
+
+    h = ToolAuditHarness(
+        original_description=original,
+        fidelity_judge=judge,
+        aut_model="m",
+        cost_estimator=_StubCostEstimator(),
+    )
+    result = h.evaluate(candidate)
+    assert result.value == pytest.approx(0.88)
+    judge.run_shrink_prompt.assert_called_once()
+
+
+def test_min_info_density_threshold_boundary():
+    """GAP-FIX 2d: boundary test using the helper function directly."""
+    # Build an original with exactly 10 content tokens (4+ chars, not stopwords)
+    # "alpha beta gamma delta epsilon zeta theta iota kappa lambda"
+    original = "alpha beta gamma delta epsilon zeta theta iota kappa lambda"
+    # Candidate retaining exactly 8 of 10 = 80% → passes (>=0.80)
+    candidate_80 = "alpha beta gamma delta epsilon zeta theta iota"
+    # Candidate retaining exactly 7 of 10 = 70% < 80% → fails
+    candidate_79 = "alpha beta gamma delta epsilon zeta theta"
+
+    assert _meets_min_info_density(original, candidate_80, threshold=0.80) is True, (
+        "80% overlap should be accepted (>= threshold)"
+    )
+    assert _meets_min_info_density(original, candidate_79, threshold=0.80) is False, (
+        "70% overlap should be rejected (< threshold)"
+    )

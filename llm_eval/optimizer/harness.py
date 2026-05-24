@@ -6,21 +6,27 @@ judging each output, and deleting the task in finally: (DEC-9 pattern).
 
 ToolAuditHarness scores a candidate tool description against the original
 via a fidelity prompt, and measures its token-footprint contribution.
+
+GAP-FIX 2: ToolAuditHarness now checks minimum info-density before calling
+the fidelity judge. A candidate that drops ≥20% of content-bearing tokens
+is short-circuited with EvalScore(value=0.0, metadata={"failure": "min_info_density"}).
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from statistics import mean
 from typing import Protocol
 
 from llm_eval import run_eval
+from llm_eval.optimizer.types import EvalScore
 from llm_eval.types import EvalInput, EvalMode
 
 
 class EvalHarness(Protocol):
     """Protocol for any harness that scores a candidate text."""
 
-    def evaluate(self, candidate: str) -> tuple[float, int]: ...
+    def evaluate(self, candidate: str) -> EvalScore: ...
 
 
 class _CostEstimatorLike(Protocol):
@@ -63,8 +69,8 @@ class PromptEvalHarness:
     cost_estimator: _CostEstimatorLike
     bb_client: object             # BlockbrainClient
 
-    def evaluate(self, candidate: str) -> tuple[float, int]:
-        """Score candidate and return (mean_score, total_cb_cost).
+    def evaluate(self, candidate: str) -> EvalScore:
+        """Score candidate and return EvalScore(value=mean_score, cb_cost=total_cb_cost).
 
         Raises:
             Any exception from run_eval or bb_client — the scratch task is
@@ -101,7 +107,9 @@ class PromptEvalHarness:
                         completion_text=resp.text,
                     )
                 )
-            return mean(scores) if scores else 0.0, sum(costs)
+            total_cost = sum(costs)
+            mean_score = mean(scores) if scores else 0.0
+            return EvalScore(value=mean_score, cb_cost=total_cost)
         finally:
             try:
                 self.bb_client.delete_agent_task(scratch_id)
@@ -130,18 +138,32 @@ class ToolAuditHarness:
     aut_model: str
     cost_estimator: _CostEstimatorLike
 
-    def evaluate(self, candidate: str) -> tuple[float, int]:
+    def evaluate(self, candidate: str) -> EvalScore:
         """Score candidate tool description.
 
+        GAP-FIX 2: Checks minimum info-density (Spec §5.3) before calling
+        the fidelity judge. A candidate that does not preserve ≥80% of the
+        original's content-bearing tokens is short-circuited with value=0.0
+        and metadata={"failure": "min_info_density"}.
+
         Returns:
-            (fidelity_score 0.0–1.0, estimated_cb_cost)
+            EvalScore with value=fidelity_score 0.0–1.0, cb_cost=estimated_cost.
         """
+        # GAP-FIX 2c — minimum info-density guard (Spec §5.3)
+        if not _meets_min_info_density(self.original_description, candidate):
+            return EvalScore(
+                value=0.0,
+                cb_cost=len(candidate),
+                explanation="rejected: content-token-set not preserved",
+                metadata={"failure": "min_info_density"},
+            )
+
         score = self._fidelity_score(candidate)
         cost = self.cost_estimator.estimate_input_only(
             model=self.aut_model,
             text=candidate,
         )
-        return score, cost
+        return EvalScore(value=score, cb_cost=cost)
 
     def _fidelity_score(self, candidate: str) -> float:
         """Ask the fidelity judge to rate how well candidate describes the same tool."""
@@ -162,3 +184,46 @@ class ToolAuditHarness:
         except (ValueError, AttributeError):
             return 0.0
         return max(0.0, min(1.0, score))
+
+
+# ---------------------------------------------------------------------------
+# GAP-FIX 2 — Minimum info-density helper (Spec §5.3)
+# ---------------------------------------------------------------------------
+
+# Stopwords used by the min-info-density check.
+_STOPWORDS: frozenset[str] = frozenset({
+    "a", "an", "the", "and", "or", "but", "is", "are", "was", "were",
+    "be", "been", "being", "have", "has", "had", "do", "does", "did",
+    "will", "would", "could", "should", "may", "might", "can", "shall",
+    "to", "of", "in", "on", "at", "by", "for", "with", "from", "that",
+    "this", "it", "its", "as", "not", "no", "if", "then", "so", "yet",
+    "when", "where", "who", "which", "how", "all", "any", "each", "some",
+    "there", "their", "they", "them", "than", "into", "through", "about",
+    "over", "after", "before", "between", "also", "more", "such", "only",
+    "up", "out", "what", "other",
+})
+
+_CONTENT_TOKEN_RE = re.compile(r"\b\w{4,}\b")
+
+
+def _content_tokens(text: str) -> frozenset[str]:
+    """Extract content-bearing token set: 4+ char words, lowercased, minus stopwords."""
+    words = _CONTENT_TOKEN_RE.findall(text.lower())
+    return frozenset(w for w in words if w not in _STOPWORDS)
+
+
+def _meets_min_info_density(original: str, candidate: str, threshold: float = 0.80) -> bool:
+    """Return True iff candidate preserves ≥threshold fraction of original's content tokens.
+
+    Spec §5.3: An empty candidate always fails (returns False).
+    A candidate that retains ≥80% of the original's content-bearing token set passes.
+    """
+    if not candidate or not candidate.strip():
+        return False
+    orig_tokens = _content_tokens(original)
+    if not orig_tokens:
+        # If original has no content tokens, any non-empty candidate passes.
+        return True
+    cand_tokens = _content_tokens(candidate)
+    preserved = len(orig_tokens & cand_tokens) / len(orig_tokens)
+    return preserved >= threshold

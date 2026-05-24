@@ -8,6 +8,12 @@ Algorithm:
   5. Stop when: no cost improvement (CONVERGED), budget exhausted
      (BUDGET_EXHAUSTED), quality unreachable (QUALITY_THRESHOLD_UNREACHABLE),
      max iterations reached (MAX_ITER), or cancel_event is set (ABORTED).
+
+GAP-FIX 1: baseline abstention guard + variant None-value filter.
+  - If baseline EvalScore.value is None (all judges abstained), stop immediately
+    with EVAL_LIKELY_BROKEN.
+  - If a variant EvalScore.value is None, drop it from Pareto candidates and
+    record it in IterationLog.failures as FailureReason.JUDGE_UNKNOWN.
 """
 from __future__ import annotations
 
@@ -19,6 +25,8 @@ from dataclasses import dataclass, field
 from llm_eval.optimizer.front import pareto_front
 from llm_eval.optimizer.strategies import ShrinkStrategy
 from llm_eval.optimizer.types import (
+    EvalScore,
+    FailureReason,
     IterationLog,
     OptimizationRun,
     StopReason,
@@ -28,12 +36,26 @@ from llm_eval.optimizer.types import (
 log = logging.getLogger(__name__)
 
 
+def _eval_score_to_variant(
+    text: str, score: EvalScore, strategy: str | None, iter: int
+) -> Variant:
+    """Convert an EvalScore to a Variant (cost=cb_cost, score=value)."""
+    return Variant(
+        text=text,
+        score=score.value,  # type: ignore[arg-type]  # caller guarantees not None
+        cost=score.cb_cost,
+        strategy=strategy,
+        iter=iter,
+        variance=score.cost_variance,
+    )
+
+
 @dataclass
 class ParetoOptimizer:
     """Pareto-front optimizer for system prompts and tool descriptions.
 
     Args:
-        harness: An EvalHarness that scores a candidate text (score, cost).
+        harness: An EvalHarness that scores a candidate text and returns EvalScore.
         strategies: List of ShrinkStrategy instances to apply each iteration.
         cost_estimator: Passed through to harness/strategies (not used directly here).
         threshold: Minimum quality score for a variant to be accepted.
@@ -67,10 +89,35 @@ class ParetoOptimizer:
         Returns:
             OptimizationRun with baseline, best, history, stop reason, and CB spent.
         """
-        score0, cost0 = self.harness.evaluate(baseline)
-        best = Variant(text=baseline, score=score0, cost=cost0, strategy=None, iter=0)
+        score0: EvalScore = self.harness.evaluate(baseline)
+        total_cb_spent = score0.cb_cost
+
+        # GAP-FIX 1 — Broken-eval baseline guard (Spec §5.1 Step 1 + Phase R.4)
+        # When the baseline score is None (all judges abstained), the optimizer
+        # cannot make progress — stop immediately with EVAL_LIKELY_BROKEN.
+        unknown = score0.metadata.get("unknown_count", 0)
+        n_runs = score0.metadata.get("n_runs", 0)
+        if score0.value is None or (
+            score0.value == 0.0 and n_runs > 0 and unknown * 2 >= n_runs
+        ):
+            # Build a dummy baseline Variant to satisfy the return type.
+            dummy_baseline = Variant(
+                text=baseline,
+                score=0.0,
+                cost=score0.cb_cost,
+                strategy=None,
+                iter=0,
+            )
+            return OptimizationRun(
+                baseline=dummy_baseline,
+                best=dummy_baseline,
+                history=[],
+                reason_for_stop=StopReason.EVAL_LIKELY_BROKEN,
+                total_cb_spent=total_cb_spent,
+            )
+
+        best = _eval_score_to_variant(baseline, score0, strategy=None, iter=0)
         history: list[IterationLog] = []
-        total_cb_spent = cost0
 
         if self.max_iter == 0:
             return OptimizationRun(
@@ -81,9 +128,7 @@ class ParetoOptimizer:
                 total_cb_spent=total_cb_spent,
             )
 
-        baseline_variant = Variant(
-            text=baseline, score=score0, cost=cost0, strategy=None, iter=0
-        )
+        baseline_variant = _eval_score_to_variant(baseline, score0, strategy=None, iter=0)
 
         for it in range(1, self.max_iter + 1):
             # GAP-2: check cancel_event between iterations
@@ -97,7 +142,7 @@ class ParetoOptimizer:
                 )
 
             iter_variants: list[Variant] = []
-            failures: list[tuple[str, str]] = []
+            failures: list[tuple[str, FailureReason]] = []
 
             def _run(strategy: ShrinkStrategy) -> object:
                 """Run one strategy and return Variant, None (no-op), or failure tuple."""
@@ -105,14 +150,8 @@ class ParetoOptimizer:
                     text = strategy.apply(best.text, llm=self.shrink_llm)
                     if text == best.text:
                         return None  # no-op: strategy produced no change
-                    s, c = self.harness.evaluate(text)
-                    return Variant(
-                        text=text,
-                        score=s,
-                        cost=c,
-                        strategy=strategy.name,
-                        iter=it,
-                    )
+                    es: EvalScore = self.harness.evaluate(text)
+                    return (text, es, strategy.name)
                 except Exception as exc:
                     log.warning("strategy %s failed: %r", strategy.name, exc)
                     return ("__failed__", strategy.name, type(exc).__name__)
@@ -125,22 +164,37 @@ class ParetoOptimizer:
                     try:
                         result = fut.result(timeout=self.per_task_timeout)
                     except Exception as exc:
-                        failures.append((futures[fut].name, type(exc).__name__))
+                        failures.append((futures[fut].name, FailureReason.NETWORK))
                         continue
 
                     if result is None:
                         continue  # no-op strategy
+
                     if (
                         isinstance(result, tuple)
                         and result
                         and result[0] == "__failed__"
                     ):
                         _, strat_name, err_kind = result
-                        failures.append((strat_name, err_kind))
+                        failures.append((strat_name, FailureReason.NETWORK))
                         continue
 
-                    iter_variants.append(result)  # type: ignore[arg-type]
-                    total_cb_spent += result.cost  # type: ignore[union-attr]
+                    # Unpack (text, EvalScore, strategy_name)
+                    var_text, eval_score, strat_name = result
+
+                    # GAP-FIX 1d — Filter None-value variants (Spec Phase R.4)
+                    if eval_score.value is None:
+                        log.warning(
+                            "strategy %s produced None-value EvalScore (judge abstained) — dropping",
+                            strat_name,
+                        )
+                        failures.append((strat_name, FailureReason.JUDGE_UNKNOWN))
+                        total_cb_spent += eval_score.cb_cost
+                        continue
+
+                    variant = _eval_score_to_variant(var_text, eval_score, strat_name, it)
+                    iter_variants.append(variant)
+                    total_cb_spent += eval_score.cb_cost
 
             # Pareto filter: include current best so it stays if it still dominates
             candidates = [best, *iter_variants]

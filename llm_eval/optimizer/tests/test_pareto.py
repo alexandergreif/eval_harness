@@ -6,7 +6,7 @@ import pytest
 
 from llm_eval.optimizer.pareto import ParetoOptimizer
 from llm_eval.optimizer.strategies import CompressMarkup
-from llm_eval.optimizer.types import StopReason
+from llm_eval.optimizer.types import EvalScore, FailureReason, StopReason
 
 
 # ---------------------------------------------------------------------------
@@ -14,15 +14,16 @@ from llm_eval.optimizer.types import StopReason
 # ---------------------------------------------------------------------------
 
 class _Harness:
-    """Programmable test harness. Maps candidate text → (score, cost)."""
+    """Programmable test harness. Maps candidate text → EvalScore."""
 
     def __init__(self, table: dict[str, tuple[float, int]]):
         self.table = table
         self.calls: list[str] = []
 
-    def evaluate(self, candidate: str) -> tuple[float, int]:
+    def evaluate(self, candidate: str) -> EvalScore:
         self.calls.append(candidate)
-        return self.table[candidate]
+        score, cost = self.table[candidate]
+        return EvalScore(value=score, cb_cost=cost)
 
 
 class _ScriptedStrategy:
@@ -178,7 +179,10 @@ def test_all_strategies_failed_stops():
     run = opt.optimize("orig")
     # No variants succeeded → Pareto front is [baseline] → new_best.cost == best.cost → CONVERGED
     assert run.reason_for_stop == StopReason.CONVERGED
-    assert run.history[0].failures == [("boom", "RuntimeError")]
+    assert len(run.history[0].failures) == 1
+    strat_name, reason = run.history[0].failures[0]
+    assert strat_name == "boom"
+    assert reason == FailureReason.NETWORK
 
 
 def test_cancel_event_stops_loop():
@@ -188,13 +192,13 @@ def test_cancel_event_stops_loop():
     call_count = 0
 
     class _CountingHarness:
-        def evaluate(self, candidate: str) -> tuple[float, int]:
+        def evaluate(self, candidate: str) -> EvalScore:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
                 # After baseline, set the cancel event
                 cancel.set()
-            return (0.9, 100 - call_count * 10)
+            return EvalScore(value=0.9, cb_cost=100 - call_count * 10)
 
     strats = [_ScriptedStrategy("a", {"orig": "shorter"})]
     opt = ParetoOptimizer(
@@ -209,3 +213,71 @@ def test_cancel_event_stops_loop():
     )
     run = opt.optimize("orig")
     assert run.reason_for_stop == StopReason.ABORTED
+
+
+# ---------------------------------------------------------------------------
+# GAP-FIX 1 — Broken-eval guard (baseline abstention + variant abstention)
+# ---------------------------------------------------------------------------
+
+def test_broken_eval_baseline_returns_eval_likely_broken():
+    """GAP-FIX 1a: baseline EvalScore(value=None) → EVAL_LIKELY_BROKEN, no history."""
+
+    class _AbstainHarness:
+        """Returns None-value EvalScore on every call (all judges abstained)."""
+        def evaluate(self, candidate: str) -> EvalScore:
+            return EvalScore(
+                value=None,
+                cb_cost=0,
+                metadata={"unknown_count": 9, "n_runs": 0},
+            )
+
+    opt = ParetoOptimizer(
+        harness=_AbstainHarness(),
+        strategies=[CompressMarkup()],
+        cost_estimator=None,
+        threshold=0.7,
+        max_iter=5,
+        cb_budget=100_000,
+        concurrency=1,
+    )
+    run = opt.optimize("some baseline text")
+    assert run.reason_for_stop == StopReason.EVAL_LIKELY_BROKEN
+    assert run.history == [], "No iteration history should be produced when baseline is broken"
+
+
+def test_none_value_variant_recorded_as_judge_unknown_failure():
+    """GAP-FIX 1e: variant with EvalScore(value=None) → FailureReason.JUDGE_UNKNOWN in IterationLog."""
+
+    class _SelectiveHarness:
+        """Returns None for 'broken_variant', normal score for baseline and others."""
+        def evaluate(self, candidate: str) -> EvalScore:
+            if candidate == "broken_variant":
+                return EvalScore(value=None, cb_cost=0, metadata={"unknown_count": 1, "n_runs": 1})
+            return EvalScore(value=0.9, cb_cost=100)
+
+    strats = [
+        _ScriptedStrategy("good", {"orig": "orig"}),      # no-op (returns same text)
+        _ScriptedStrategy("broken", {"orig": "broken_variant"}),
+    ]
+    opt = ParetoOptimizer(
+        harness=_SelectiveHarness(),
+        strategies=strats,
+        cost_estimator=None,
+        threshold=0.7,
+        max_iter=1,
+        cb_budget=100_000,
+        concurrency=2,
+    )
+    run = opt.optimize("orig")
+    assert len(run.history) == 1
+    log = run.history[0]
+    # The broken variant must NOT appear in variants (filtered out)
+    variant_texts = [v.text for v in log.variants]
+    assert "broken_variant" not in variant_texts, (
+        "A None-value variant should be dropped from the Pareto candidates"
+    )
+    # It must appear in failures as JUDGE_UNKNOWN
+    failure_reasons = [reason for _, reason in log.failures]
+    assert FailureReason.JUDGE_UNKNOWN in failure_reasons, (
+        f"Expected JUDGE_UNKNOWN in failures, got: {log.failures}"
+    )
