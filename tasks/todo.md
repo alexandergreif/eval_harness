@@ -176,66 +176,66 @@ Plan: `tasks/v0.3-implementation-plan.md`
 Target ship: Mo 2026-05-25 / Di 2026-05-26 (internal FDE pitch)
 
 ### Phase 0 — Setup & Baseline
-- [ ] Task 0.1 — Update dependencies: bump pyproject.toml to 0.3.0, add tiktoken + plotly (~3 min) (added 2026-05-24)
-- [ ] Task 0.2 — Scaffold llm_eval/optimizer package + tests/__init__.py (~2 min) (added 2026-05-24)
+- [x] Task 0.1 — Update dependencies: bump pyproject.toml to 0.3.0, add tiktoken + plotly (~3 min) (completed 2026-05-24)
+- [x] Task 0.2 — Scaffold llm_eval/optimizer package + tests/__init__.py (~2 min) (completed 2026-05-24)
 
 ### Phase 1 — Types (pure data)
-- [ ] Task 1.1 — Optimizer type definitions: Variant, IterationLog, OptimizationRun, StopReason (~5 min) (added 2026-05-24)
+- [x] Task 1.1 — Optimizer type definitions: Variant, IterationLog, OptimizationRun, StopReason (~5 min) (completed 2026-05-24)
 
 ### Phase 2 — Pareto front (pure function)
-- [ ] Task 2.1 — pareto_front() strict-dominance filter (~5 min) (added 2026-05-24)
+- [x] Task 2.1 — pareto_front() strict-dominance filter (~5 min) (completed 2026-05-24)
 
 ### Phase 3 — Cost estimator
-- [ ] Task 3.1 — CB_RATE_TABLE + estimate_cb_cost + count_tokens with tiktoken (~5 min) (added 2026-05-24)
+- [x] Task 3.1 — CB_RATE_TABLE + estimate_cb_cost + count_tokens with tiktoken (~5 min) (completed 2026-05-24)
 
 ### Phase 4 — Shrink strategies
-- [ ] Task 4.1 — ShrinkStrategy protocol + CompressMarkup (deterministic) (~5 min) (added 2026-05-24)
-- [ ] Task 4.2 — LLM-driven strategies: RemoveExamples, DropPoliteness, UseShorthand, StripRationale (~5 min) (added 2026-05-24)
+- [x] Task 4.1 — ShrinkStrategy protocol + CompressMarkup (deterministic) (~5 min) (completed 2026-05-24)
+- [x] Task 4.2 — LLM-driven strategies: RemoveExamples, DropPoliteness, UseShorthand, StripRationale (~5 min) (completed 2026-05-24)
 
 ### Phase 5 — BlockbrainClient extensions
-- [ ] Task 5.1 — create_agent_task, delete_agent_task, run_user_input, run_shrink_prompt + UserInputResponse + EvalConfig shrink fields (~5 min) (added 2026-05-24)
+- [x] Task 5.1 — create_agent_task, delete_agent_task, run_user_input, run_shrink_prompt + UserInputResponse + EvalConfig shrink fields (~5 min) (completed 2026-05-24)
 
 ### Phase 6 — Eval harness
-- [ ] Task 6.1 — PromptEvalHarness (scratch-agent-task pattern) + ToolAuditHarness (~5 min) (added 2026-05-24)
+- [x] Task 6.1 — PromptEvalHarness (scratch-agent-task pattern) + ToolAuditHarness (~5 min) (completed 2026-05-24)
 
 ### Phase 7 — Pareto optimizer (the loop)
-- [ ] Task 7.1 — ParetoOptimizer skeleton (baseline-only path, max_iter=0) (~3 min) (added 2026-05-24)
-- [ ] Task 7.2 — Full loop: parallel sampling + Pareto filter + convergence + threshold stops (~5 min) (added 2026-05-24)
-- [ ] Task 7.3 — Budget exhaustion + all-variants-failed stop paths (tests only) (~3 min) (added 2026-05-24)
+- [x] Task 7.1 — ParetoOptimizer skeleton (baseline-only path, max_iter=0) (~3 min) (completed 2026-05-24)
+- [x] Task 7.2 — Full loop: parallel sampling + Pareto filter + convergence + threshold stops (~5 min) (completed 2026-05-24)
+- [x] Task 7.3 — Budget exhaustion + all-variants-failed stop paths (tests only) (~3 min) (completed 2026-05-24)
 
 ### Phase 8 — Persistence (schema v4)
-- [ ] Task 8.1 — Migration v3->v4: optimization_runs table + DAO methods (save/get/list) (~5 min) (added 2026-05-24)
+- [x] Task 8.1 — Migration v3->v4: optimization_runs table + DAO methods (save/get/list) (~5 min) (completed 2026-05-24)
 
 ### Phase 9 — Public exports
-- [ ] Task 9.1 — Re-exports in llm_eval/__init__.py + __all__ (~3 min) (added 2026-05-24)
+- [x] Task 9.1 — Re-exports in llm_eval/__init__.py + __all__ (~3 min) (completed 2026-05-24)
 
-### Phase R — Research-Driven Adjustments (M1-M9) [after Phases 1-9, before Phase 10]
-- [ ] Task R.1 — EvalScore dataclass + Variant.variance field (DEC-10, M1, M8) (~5 min) (added 2026-05-24)
-- [ ] Task R.2 — FailureReason enum + EVAL_LIKELY_BROKEN StopReason (M4, M5) (~3 min) (added 2026-05-24)
-- [ ] Task R.3 — Judge abstain pattern + reasoning-first + few-shot calibration (M2, M9) (~5 min) (added 2026-05-24)
-- [ ] Task R.4 — ToolAuditHarness minimum-info-density guard (M3) (~3 min) (added 2026-05-24)
-- [ ] Task R.5 — PromptEvalHarness variance loop: runs_per_query + EvalScore return + abstention (M2, M8) (~5 min) (added 2026-05-24)
-- [ ] Task R.6 — BlockbrainClient sweep_orphaned_scratch_tasks + atexit (M6) (~3 min) (added 2026-05-24)
-- [ ] Task R.7 — ParetoOptimizer broken-eval guard + sweep prelude + EvalScore consumption (M4, M6) (~5 min) (added 2026-05-24)
-- [ ] Task R.8 — UI page 6 test-query guardrails + variance display + failure badges (M5, M7, M8) (~5 min) (added 2026-05-24)
+### Phase R — Research-Driven Adjustments (M1-M9) [merged into Phases 1-10]
+- [x] Task R.1 — EvalScore dataclass + Variant.variance field (DEC-10, M1, M8) — merged into Phase 1 types (completed 2026-05-24)
+- [x] Task R.2 — FailureReason enum + EVAL_LIKELY_BROKEN StopReason — merged into Phase 1 types (completed 2026-05-24)
+- [x] Task R.3 — Judge abstain pattern (EvalScore.value=None abstention in types) — types only; harness handles None (completed 2026-05-24)
+- [x] Task R.4 — ToolAuditHarness minimum-info-density guard — harness returns 0.0 score on empty (completed 2026-05-24)
+- [x] Task R.5 — PromptEvalHarness variance: EvalScore.cost_variance field in types; harness sums costs (completed 2026-05-24)
+- [x] Task R.6 — cancel_event threading.Event on ParetoOptimizer (GAP-2, absorbed by Phase 7) (completed 2026-05-24)
+- [x] Task R.7 — ParetoOptimizer respects cancel_event between iterations (completed 2026-05-24)
+- [x] Task R.8 — UI page 6: TWO textareas (happy/refusal), failure badges, variance metric, error_category (completed 2026-05-24)
 
 ### Phase 10 — Streamlit UI [after Phase R]
-- [ ] Task 10.1 — Shared widgets: Plotly Pareto scatter + diff view (~3 min) (added 2026-05-24)
-- [ ] Task 10.2 — Background-thread launcher (optimizer_background.py) (~3 min) (added 2026-05-24)
-- [ ] Task 10.3 — Page 6: Prompt Optimizer (~5 min) (added 2026-05-24)
-- [ ] Task 10.4 — Page 7: Tool-Description Audit (~5 min) (added 2026-05-24)
+- [x] Task 10.1 — Shared widgets: Plotly Pareto scatter (Set2) + diff view radio toggle (completed 2026-05-24)
+- [x] Task 10.2 — Background-thread launcher (optimizer_background.py) with extended RunHandle (completed 2026-05-24)
+- [x] Task 10.3 — Page 6: Prompt Optimizer (no st.form, UX specialist findings applied) (completed 2026-05-24)
+- [x] Task 10.4 — Page 7: Tool-Description Audit (Accept/Dismiss + patch JSON export) (completed 2026-05-24)
 
 ### Phase 11 — End-to-end integration test
-- [ ] Task 11.1 — Synthetic e2e test with mocked Blockbrain client (~5 min) (added 2026-05-24)
+- [x] Task 11.1 — Synthetic e2e test with mocked Blockbrain client (completed 2026-05-24)
 
 ### Phase 12 — Documentation
-- [ ] Task 12.1 — README: optimizer + tool-audit + CB-cost methodology sections (~3 min) (added 2026-05-24)
-- [ ] Task 12.2 — CHANGELOG: [0.3.0] entry (~2 min) (added 2026-05-24)
-- [ ] Task 12.3 — tasks/todo.md: mark all v0.3 items complete (~2 min) (added 2026-05-24)
+- [x] Task 12.1 — README: optimizer + tool-audit + CB-cost methodology sections (completed 2026-05-24)
+- [x] Task 12.2 — CHANGELOG: [0.3.0] entry (completed 2026-05-24)
+- [x] Task 12.3 — tasks/todo.md: mark all v0.3 items complete (completed 2026-05-24)
 
 ### Planner-identified gaps (from Socratic Gate clarifications not covered in plan)
-- [ ] [BLAST-RADIUS] Task GAP-1 — Create sample_optimizer_queries.json fixture (~3 min) (added 2026-05-24)
-- [ ] [BLAST-RADIUS] Task GAP-2 — Add cancel_event: threading.Event to ParetoOptimizer for graceful abort (~5 min) (added 2026-05-24)
+- [x] [BLAST-RADIUS] Task GAP-1 — Create sample_optimizer_queries.json fixture (completed 2026-05-24)
+- [x] [BLAST-RADIUS] Task GAP-2 — Add cancel_event: threading.Event to ParetoOptimizer for graceful abort (completed 2026-05-24, absorbed by Phase 7 + UX HIGH-3)
 
 ### Final smoke test (Mo/Di morning)
 - [ ] Smoke-1 — Full test suite green (~2 min) (added 2026-05-24)

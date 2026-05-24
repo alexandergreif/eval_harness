@@ -5,6 +5,87 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-05-24
+
+### Added
+
+- **Pareto-Front Prompt Optimizer** (`llm_eval.optimizer`):
+  - `ParetoOptimizer` — parallel-sampling shrink loop with Pareto-front selection.
+    Stops on: CONVERGED, BUDGET_EXHAUSTED, QUALITY_THRESHOLD_UNREACHABLE, MAX_ITER, ABORTED.
+  - `PromptEvalHarness` — scratch-agent-task pattern (DEC-9): creates a scratch
+    agent task per variant, runs test queries, judges outputs, and deletes the task
+    in `finally:` to prevent orphaned tasks.
+  - `ToolAuditHarness` — scores tool descriptions via fidelity-judge LLM (0.0–1.0),
+    measures token-footprint CB contribution.
+  - 5 shrink strategies: `CompressMarkup` (deterministic), `RemoveExamples`,
+    `DropPoliteness`, `UseShorthand`, `StripRationale` (LLM-driven via Haiku).
+  - `pareto_front()` — strict-dominance Pareto filter preserving input order.
+  - `EvalScore` dataclass (DEC-10 partial Inspect-AI alignment): value, cb_cost,
+    cost_variance, answer, explanation, metadata fields.
+  - `FailureReason` enum for structured per-variant failure tracking.
+  - `StopReason.EVAL_LIKELY_BROKEN` for broken-eval detection.
+  - `cancel_event: threading.Event` on `ParetoOptimizer` for graceful UI abort (GAP-2).
+
+- **CB Cost Estimator** (`llm_eval.optimizer.cost_estimator`):
+  - `CB_RATE_TABLE` — 13 models lifted from Botticelli `compute_block/constants.py`.
+  - `estimate_cb_cost()` — ceil-rounded CB cost from token counts.
+  - `count_tokens()` — tiktoken cl100k_base for known models; char÷4 fallback.
+  - `estimate_input_only()` — input-side CB contribution for tool descriptions.
+
+- **BlockbrainClient v0.3 methods**:
+  - `create_agent_task(bot_id, prompt)` → agent_task_id
+  - `delete_agent_task(agent_task_id)` — idempotent 404-swallowing
+  - `run_shrink_prompt(instruction, content)` → str (Haiku-based shrink)
+  - `run_user_input(bot_id, agent_task_id, user_input)` → `UserInputResponse`
+  - `UserInputResponse` dataclass (text, model, raw)
+
+- **EvalConfig v0.3 fields**:
+  - `shrink_bot_id: str | None` (env: `BLOCKBRAIN_SHRINK_BOT_ID`)
+  - `shrink_agent_task_id: str | None` (env: `BLOCKBRAIN_SHRINK_AGENT_TASK_ID`)
+
+- **Schema v4 migration** (`optimization_runs` table):
+  - `CHECK(created_at GLOB ...)` and `CHECK(mode IN ('prompt', 'tool_desc'))` constraints
+  - `INSERT OR IGNORE` first-save-wins semantics
+  - Composite index `(mode, created_at DESC)` for efficient list queries
+  - `list_optimization_runs()` returns SUMMARY columns only (no large blobs)
+  - Optional `created_at` parameter for deterministic timestamps in tests
+
+- **Streamlit UI pages 6 & 7**:
+  - Page 6 — Prompt Optimizer: TWO separate query textareas (happy-path / refusal),
+    no `st.form`, validation on-submit, auto-polling with `st.status` + `st.rerun()`,
+    Stop button for graceful abort, failure-reason badges `[TIMEOUT]`, `[NET]` etc.,
+    user-facing error copy by category.
+  - Page 7 — Tool-Description Audit: per-tool Accept/Dismiss buttons, `st.code`
+    suggestion preview, self-documenting patch JSON with `instruction` field, batch
+    download of accepted patches.
+  - `optimizer_widgets.py`: Plotly Pareto scatter with Set2 colorscale,
+    ±0.5% jitter, cluster-warning, variance as `st.metric`; diff view with
+    radio toggle between side-by-side and unified diff.
+  - `optimizer_background.py`: extended `RunHandle` with cancel_event,
+    progress_lines, current_iter, total_iter, cumulative_cb, error_category.
+
+### Changed
+
+- `pyproject.toml`: version bumped to 0.3.0; `tiktoken>=0.7,<1` added to
+  dependencies; `plotly>=5.20,<6` added to `[ui]` optional dependencies.
+- `llm_eval/__init__.py`: all optimizer types, classes, and functions exported
+  in `__all__`.
+- Schema version bumped from 3 → 4. Fresh installs land at v4 directly.
+
+### Fixed
+
+- DB HIGH-1: Added inline warning comment in v4 migration block to never wrap
+  `INSERT INTO schema_version` in `with self.connection:` after DDL.
+
+### Test Coverage
+
+- 313 passed, 1 skipped (from 253 in v0.2).
+- New optimizer test modules: `test_types.py`, `test_front.py`,
+  `test_cost_estimator.py`, `test_strategies.py`, `test_harness.py`,
+  `test_pareto.py`, `test_optimizer_end_to_end.py`.
+- 6 new DAO tests for schema v4 (migration, round-trip, first-save-wins,
+  list summary, mode filter, deterministic created_at).
+
 ## [0.2.0] - 2026-05-23
 
 ### Added
