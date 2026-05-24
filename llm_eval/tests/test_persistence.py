@@ -601,6 +601,92 @@ class TestSchemaV4Migration:
         }
         assert expected <= cols
 
+    def test_v3_to_v4_migration_preserves_existing_eval_results(
+        self, tmp_path
+    ) -> None:
+        """SECONDARY-FIX 4: eval_results rows survive the v3→v4 migration intact.
+
+        Pattern from test_v2_to_v3_upgrade_preserves_eval_results (lessons.md):
+        INSERT one representative row BEFORE migration, open with EvalDAO (triggers
+        migration), assert the row is still retrievable afterward. Also assert
+        schema_version shows version=4.
+        """
+        import sqlite3
+
+        path = str(tmp_path / "v3_data.db")
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+
+        # Build a v3 schema by hand (no optimization_runs table yet)
+        conn.executescript("""
+            CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+            INSERT INTO schema_version VALUES (3);
+
+            CREATE TABLE eval_results (
+                id TEXT PRIMARY KEY,
+                mode TEXT NOT NULL,
+                score REAL NOT NULL,
+                passed INTEGER NOT NULL,
+                reasoning TEXT NOT NULL DEFAULT '',
+                cost_usd REAL NOT NULL DEFAULT 0.0,
+                model TEXT NOT NULL,
+                judge_model TEXT NOT NULL DEFAULT '',
+                timestamp TEXT NOT NULL,
+                convo_id TEXT,
+                threshold REAL NOT NULL DEFAULT 0.7,
+                eval_input_prompt TEXT NOT NULL DEFAULT '',
+                eval_input_output TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                golden_dataset_id TEXT
+            );
+
+            CREATE TABLE golden_datasets (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                cases_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+        """)
+
+        # INSERT one eval_results row before migration
+        test_id = "pre-migration-row-abc123"
+        conn.execute(
+            """
+            INSERT INTO eval_results
+                (id, mode, score, passed, reasoning, cost_usd, model, judge_model,
+                 timestamp, convo_id, threshold, eval_input_prompt, eval_input_output)
+            VALUES
+                (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                test_id, "judge", 0.85, 1, "looks good", 0.001, "gpt-4o", "",
+                "2026-05-24T10:00:00.000000Z", "convo-preserve-test", 0.7,
+                "What is 2+2?", "4",
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        # Trigger migration by opening EvalDAO
+        dao = EvalDAO(path)
+
+        # Assert schema_version is now 4
+        version_row = dao.connection.execute(
+            "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1"
+        ).fetchone()
+        assert version_row[0] == 4, f"Expected schema_version=4, got {version_row[0]}"
+
+        # Assert the pre-migration row is still present and intact
+        fetched = dao.get_by_id(test_id)
+        assert fetched is not None, (
+            f"Pre-migration eval_results row {test_id!r} was lost during v3→v4 migration"
+        )
+        assert fetched.model == "gpt-4o"
+        assert fetched.score == pytest.approx(0.85)
+        assert fetched.convo_id == "convo-preserve-test"
+
+        dao.close()
+
 
 class TestOptimizationRunDAO:
     """Tests for save_optimization_run / get_optimization_run / list_optimization_runs."""
