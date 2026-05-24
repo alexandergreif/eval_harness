@@ -1,4 +1,4 @@
-"""Plotly Pareto-scatter and diff view for the optimizer pages.
+"""Plotly Pareto-scatter, diff view, and failure-badge helpers for the optimizer pages.
 
 Kept outside llm_eval_ui/pages/ to avoid Streamlit auto-routing.
 
@@ -8,6 +8,8 @@ UX specialist findings applied:
     Display variance as separate st.metric.
   - UX MEDIUM-4: Diff view — radio toggle between unified diff and side-by-side
     st.columns(2). Default side-by-side when baseline < 2000 chars.
+  - UX MEDIUM-6: Failure-reason badge helper extracted from 6_Prompt_Optimizer.py
+    (SECONDARY-FIX 5) so it is unit-testable without launching Streamlit.
 """
 from __future__ import annotations
 
@@ -145,6 +147,51 @@ def _maybe_cluster_warning(xs: list[float], ys: list[float]) -> None:
 # ---------------------------------------------------------------------------
 # Diff view (UX MEDIUM-4)
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Failure-badge helpers (SECONDARY-FIX 5, UX MEDIUM-6)
+# ---------------------------------------------------------------------------
+
+# Mapping from FailureReason enum value (string) to (label_tag, emoji).
+# All 6 FailureReason values are represented.
+_FAILURE_REASON_BADGE: dict[str, tuple[str, str]] = {
+    "agent_low_quality": ("[QUALITY]", "\U0001f4c9"),   # AGENT_LOW_QUALITY
+    "judge_unknown":     ("[UNKNOWN]", "❓"),        # JUDGE_UNKNOWN
+    "network":           ("[NET]",     "\U0001f310"),    # NETWORK
+    "timeout":           ("[TIMEOUT]", "⏱"),        # TIMEOUT
+    "bad_spec":          ("[SPEC]",    "⚠️"),  # BAD_SPEC
+    "min_info_density":  ("[DENSITY]", "⚠️"),  # MIN_INFO_DENSITY
+}
+
+
+def failure_badge(reason_value: str) -> str:
+    """Return a text badge with label and emoji for a FailureReason value.
+
+    SECONDARY-FIX 5: Extracted from 6_Prompt_Optimizer.py so it is unit-testable
+    without launching Streamlit.
+
+    Args:
+        reason_value: A FailureReason enum .value string (e.g. 'timeout', 'network').
+
+    Returns:
+        A string like '[TIMEOUT] ⏱' — label tag followed by emoji.
+    """
+    key = reason_value.lower()
+    label, emoji = _FAILURE_REASON_BADGE.get(key, ("[ERR]", "❌"))
+    return f"{label} {emoji}"
+
+
+def failure_badge_legend() -> list[tuple[str, str, str]]:
+    """Return all 6 (reason_value, label, emoji) entries for documentation or UI legend.
+
+    Returns:
+        List of (reason_value, label_tag, emoji) tuples — all 6 FailureReason values.
+    """
+    return [
+        (reason, label, emoji)
+        for reason, (label, emoji) in _FAILURE_REASON_BADGE.items()
+    ]
+
 
 def render_diff(baseline: str, best: str) -> None:
     """Render a diff between baseline and best.

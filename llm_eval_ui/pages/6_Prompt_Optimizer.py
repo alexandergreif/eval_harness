@@ -33,7 +33,7 @@ from llm_eval_ui.optimizer_background import (
     is_done,
     launch_optimizer,
 )
-from llm_eval_ui.optimizer_widgets import render_diff, render_pareto_scatter
+from llm_eval_ui.optimizer_widgets import failure_badge, render_diff, render_pareto_scatter
 from llm_eval_ui.state import build_eval_config, init_session_state
 
 st.set_page_config(page_title="Prompt Optimizer", layout="wide")
@@ -205,7 +205,9 @@ elif handle is not None and is_done(handle):
                         st.write(f"- `{v.strategy}` — score {v.score:.2f}, cost {v.cost:,} CB")
                     for strat_name, err_kind in log.failures:
                         # UX MEDIUM-6: failure-reason badges with text labels
-                        badge = _failure_badge(err_kind)
+                        # SECONDARY-FIX 5: badge now comes from shared optimizer_widgets
+                        err_str = err_kind.value if hasattr(err_kind, "value") else str(err_kind)
+                        badge = failure_badge(err_str)
                         st.write(f"- {badge} `{strat_name}` failed")
 
             with st.expander("Diff — baseline vs best"):
@@ -243,25 +245,6 @@ elif handle is not None and is_done(handle):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-_FAILURE_BADGE_MAP: dict[str, str] = {
-    "TimeoutError": "[TIMEOUT]",
-    "timeout": "[TIMEOUT]",
-    "ConnectionError": "[NET]",
-    "BlockbrainAPIError": "[NET]",
-    "network": "[NET]",
-    "ConfigurationError": "[CONFIG]",
-    "RuntimeError": "[ERR]",
-}
-
-
-def _failure_badge(err_kind: str) -> str:
-    """UX MEDIUM-6: return a text badge for the failure reason."""
-    for key, badge in _FAILURE_BADGE_MAP.items():
-        if key.lower() in err_kind.lower():
-            return badge
-    return f"[{err_kind[:8].upper()}]"
-
 
 def _log_to_dict(log) -> dict:
     return {
