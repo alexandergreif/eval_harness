@@ -4607,3 +4607,18 @@ STATUS: COMPLETE
 **Wiki promotion:** scheduled as a post-Mo/Di task (Task #16). Each external source becomes a `wiki/sources/*.md` entry via `/wiki intake`; our distilled patterns become `wiki/concepts/harness-engineering.md` via `/wiki compile`.
 
 **Next step:** patch design spec + implementation plan, then hand off to `superpowers:executing-plans`.
+
+## Requirements: v0.3 Prompt & Tool-Description Optimizer (2026-05-24)
+
+v0.3 builds a Pareto-Front Prompt + Tool-Description Optimizer on top of `eval_layer` v0.2, addressing the Eberspächer Compute-Block burn raised in `raw/research/slack_thread.md`. Full design is in `tasks/v0.3-prompt-tool-optimizer-design.md` (10 DECs incl. DEC-10 partial Inspect-AI alignment, DEC-9 scratch-agent-task pattern). Implementation plan is in `tasks/v0.3-implementation-plan.md` spanning Phases 0-12 plus **Phase R** (M1-M9 research-driven adjustments derived from `raw/research/harness-engineering-aggregate.md`). Tech stack: Python 3.11+, Streamlit, SQLite (schema v3 → v4), `plotly`, `tiktoken`, `sentence-transformers` (existing). Single-user localhost (auth model inherited from v0.2; no new auth surface).
+
+Phase-0 Socratic-Gate clarifications (Leonidas, 2026-05-24):
+
+1. **Git**: New GitHub repo `github.com/alexandergreif/eval_harness` initialized. Local `.git` set up with v0.2 + v0.3-planning as initial commit `5d70b1b`. All per-task commits go onto `main`. Foundry-managed `.claude/` agents directory intentionally not tracked (per Foundry Discipline in CLAUDE.md).
+2. **Demo bot**: Will be created by user later this evening (2026-05-24). Until then, all developer + tester work uses mocked `BlockbrainClient`. Smoke test on Mo-morning 2026-05-25 against the real bot.
+3. **Test queries**: BOTH — fixtures shipped as repo defaults under `llm_eval/tests/fixtures/sample_optimizer_queries.json` (~5 queries, mix positive + ≥1 refusal/negative case to honor M7), AND the UI keeps the textarea for live override. Fixtures provide a working default if the user has no real queries ready Mo-morning.
+4. **Optimizer abort UI**: Graceful — "Stop after current iteration" button checks a `cancel_event: threading.Event` flag between iterations of the Pareto loop. Currently-running iteration finishes normally so the Pareto front stays valid and no scratch agent-tasks leak. No hard-kill in v0.3.
+
+Target ship: Mo 2026-05-25 / Di 2026-05-26 for internal FDE pitch (Antonius Gress, Thomas Kolar, Florian Schöpp, Matthias Huss, Chris Nißle). Pitch differentiator: *"Omni Analytics built the harness pattern for Quality + Governance. We apply it to the Cost dimension that's currently unaddressed."*
+
+Pipeline orchestration: **fde-workflow** (full Spartan-Forge FDE pipeline), executing Phases 0-12 + Phase R of the plan. Leonidas orchestrates each role-stage as a sequential subagent.
