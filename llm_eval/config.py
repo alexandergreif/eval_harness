@@ -71,6 +71,10 @@ class EvalConfig:
     cost_per_1k_prompt: dict[str, float] = field(default_factory=dict)
     cost_per_1k_completion: dict[str, float] = field(default_factory=dict)
 
+    # v0.3 — optimizer shrink-bot (optional; falls back to judge bot if unset)
+    shrink_bot_id: str | None = None          # env: BLOCKBRAIN_SHRINK_BOT_ID
+    shrink_agent_task_id: str | None = None   # env: BLOCKBRAIN_SHRINK_AGENT_TASK_ID
+
     def __post_init__(self) -> None:
         """Validate configuration immediately after construction.
 
@@ -140,4 +144,6 @@ class EvalConfig:
             judge_agent_task_id=agent_id,
             db_path=db_path,
             http_timeout=(connect_timeout, read_timeout),
+            shrink_bot_id=os.environ.get("BLOCKBRAIN_SHRINK_BOT_ID") or None,
+            shrink_agent_task_id=os.environ.get("BLOCKBRAIN_SHRINK_AGENT_TASK_ID") or None,
         )

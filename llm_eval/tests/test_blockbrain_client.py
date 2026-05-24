@@ -522,3 +522,89 @@ class TestFetchActiveBotDetails:
             client.fetch_active_bot_details("bot-abc")
         called_url = mock_get.call_args[0][0]
         assert called_url.endswith("/cortex/active-bot/bot-abc")
+
+
+# ---------------------------------------------------------------------------
+# v0.3 — Scratch-agent-task + shrink-prompt tests
+# ---------------------------------------------------------------------------
+
+
+class TestCreateAgentTask:
+    """Task 5.1 — POST /cortex/agent-task."""
+
+    def test_create_agent_task_posts_and_returns_id(self) -> None:
+        """create_agent_task() POSTs to /cortex/agent-task and returns the 'id'."""
+        client = BlockbrainClient(_make_config())
+        mock_resp = _mock_response(200, {"id": "task-xyz"})
+
+        with patch("requests.post", return_value=mock_resp) as mock_post:
+            task_id = client.create_agent_task(bot_id="bot-1", prompt="be terse")
+
+        assert task_id == "task-xyz"
+        args, kwargs = mock_post.call_args
+        assert "/cortex/agent-task" in args[0]
+        assert kwargs["json"]["prompt"] == "be terse"
+        assert kwargs["json"]["botId"] == "bot-1"
+
+
+class TestDeleteAgentTask:
+    """Task 5.1 — DELETE /cortex/agent-task/{id}."""
+
+    def test_delete_agent_task_calls_endpoint(self) -> None:
+        """delete_agent_task() calls DELETE /cortex/agent-task/{id}."""
+        client = BlockbrainClient(_make_config())
+        mock_resp = _mock_response(204, "")
+
+        with patch("requests.delete", return_value=mock_resp) as mock_del:
+            client.delete_agent_task("task-xyz")
+
+        args, _ = mock_del.call_args
+        assert "/cortex/agent-task/task-xyz" in args[0]
+
+    def test_delete_agent_task_swallows_404(self) -> None:
+        """delete_agent_task() does not raise on 404 (idempotent cleanup)."""
+        client = BlockbrainClient(_make_config())
+        mock_resp = _mock_response(404, "not found")
+
+        with patch("requests.delete", return_value=mock_resp):
+            # Must not raise
+            client.delete_agent_task("task-already-gone")
+
+
+class TestRunShrinkPrompt:
+    """Task 5.1 — run_shrink_prompt via /cortex/completions/v2/user-input."""
+
+    def test_run_shrink_prompt_returns_assistant_text(self) -> None:
+        """run_shrink_prompt() returns the 'content' field from the response."""
+        client = BlockbrainClient(_make_config())
+        mock_resp = _mock_response(200, {"content": "shortened version here"})
+
+        with patch("requests.post", return_value=mock_resp):
+            out = client.run_shrink_prompt(
+                instruction="Remove examples", content="long original"
+            )
+
+        assert out == "shortened version here"
+
+
+class TestRunUserInput:
+    """Task 5.1 — run_user_input via /cortex/completions/v2/user-input."""
+
+    def test_run_user_input_returns_response_object(self) -> None:
+        """run_user_input() returns a UserInputResponse with text and model."""
+        from llm_eval.blockbrain_client import UserInputResponse
+
+        client = BlockbrainClient(_make_config())
+        mock_resp = _mock_response(200, {
+            "content": "bot reply",
+            "model": "anthropic-claude-sonnet-4-6",
+        })
+
+        with patch("requests.post", return_value=mock_resp):
+            resp = client.run_user_input(
+                bot_id="bot-1", agent_task_id="task-xyz", user_input="hi"
+            )
+
+        assert isinstance(resp, UserInputResponse)
+        assert resp.text == "bot reply"
+        assert resp.model == "anthropic-claude-sonnet-4-6"

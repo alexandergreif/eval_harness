@@ -56,6 +56,14 @@ class JudgeResponse:
     reasoning: str
 
 
+@dataclass
+class UserInputResponse:
+    """Parsed response from POST /cortex/completions/v2/user-input (v0.3)."""
+    text: str
+    model: str | None
+    raw: dict
+
+
 # ---------------------------------------------------------------------------
 # BlockbrainClient
 # ---------------------------------------------------------------------------
@@ -89,6 +97,9 @@ class BlockbrainClient:
         self._judge_bot_id = config.judge_bot_id
         self._judge_agent_task_id = config.judge_agent_task_id
         self._timeout = config.http_timeout
+        # v0.3 — shrink-bot (optional; falls back to judge bot/task if unset)
+        self._shrink_bot_id = config.shrink_bot_id
+        self._shrink_agent_task_id = config.shrink_agent_task_id
 
     def __repr__(self) -> str:
         """SEC-F1: API key is NEVER included in repr."""
@@ -144,6 +155,41 @@ class BlockbrainClient:
             message=f"{context} returned HTTP {response.status_code}",
             response_body=safe_body,
         )
+
+    def _raise_for_http(
+        self,
+        response: requests.Response,
+        op: str,
+    ) -> None:
+        """Alias for _raise_for_status that accepts 2xx codes (200, 201, 204).
+
+        Used by v0.3 methods which may receive 201/204 (create/delete).
+        """
+        if response.status_code in (200, 201, 204):
+            return
+        try:
+            raw_body = response.content[:_MAX_RESPONSE_BYTES].decode("utf-8", errors="replace")
+        except Exception:
+            raw_body = ""
+        safe_body = self._redact(raw_body)
+        raise BlockbrainAPIError(
+            status_code=response.status_code,
+            message=f"{op} returned HTTP {response.status_code}",
+            response_body=safe_body,
+        )
+
+    def _safe_json(self, response: requests.Response) -> dict[str, Any]:
+        """Read and parse JSON body, raising BlockbrainAPIError on failure."""
+        body = self._read_body(response)
+        try:
+            data: dict[str, Any] = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise BlockbrainAPIError(
+                status_code=response.status_code,
+                message=f"_safe_json: invalid JSON — {exc}",
+                response_body=self._redact(body[:256]),
+            ) from exc
+        return data
 
     # ---------------------------------------------------------------------------
     # Public API methods
@@ -360,6 +406,151 @@ class BlockbrainClient:
                 response_body=self._redact(body[:256]),
             ) from exc
         return data
+
+    # ---------------------------------------------------------------------------
+    # v0.3 — Scratch-agent-task + shrink-prompt support
+    # ---------------------------------------------------------------------------
+
+    def create_agent_task(self, *, bot_id: str, prompt: str) -> str:
+        """POST /cortex/agent-task. Returns the new agent_task_id.
+
+        Used by PromptEvalHarness to create a scratch agent-task per variant.
+        The task MUST be deleted in a finally: block (see DEC-9 scratch-agent-task pattern).
+
+        Args:
+            bot_id: The AUT bot to attach the task to.
+            prompt: The variant system prompt to test.
+
+        Returns:
+            agent_task_id (str) — the 'id' from the response body.
+
+        Raises:
+            BlockbrainAPIError: On non-2xx HTTP response or missing 'id' field.
+        """
+        url = f"{self._base_url}/cortex/agent-task"
+        body = {"botId": bot_id, "prompt": prompt}
+        resp = requests.post(
+            url,
+            headers=self._headers(),
+            json=body,
+            timeout=self._timeout,
+            allow_redirects=False,  # SEC-F3
+        )
+        self._raise_for_http(resp, op="create_agent_task")
+        data = self._safe_json(resp)
+        task_id = data.get("id")
+        if not isinstance(task_id, str):
+            raise BlockbrainAPIError(
+                status_code=resp.status_code,
+                message="create_agent_task: missing 'id' in response body",
+                response_body=self._redact(str(data)[:256]),
+            )
+        return task_id
+
+    def delete_agent_task(self, agent_task_id: str) -> None:
+        """DELETE /cortex/agent-task/{id}.
+
+        Idempotent: 404 is silently swallowed so cleanup always succeeds.
+        This MUST be called from a finally: block in the harness (SEC-F8 pattern).
+
+        Raises:
+            BlockbrainAPIError: On non-2xx/non-404 HTTP response.
+        """
+        url = f"{self._base_url}/cortex/agent-task/{agent_task_id}"
+        resp = requests.delete(
+            url,
+            headers=self._headers(),
+            timeout=self._timeout,
+            allow_redirects=False,  # SEC-F3
+        )
+        if resp.status_code in (200, 204, 404):
+            return
+        self._raise_for_http(resp, op="delete_agent_task")
+
+    def run_shrink_prompt(self, *, instruction: str, content: str) -> str:
+        """Invoke the Optimizer-LLM (Haiku) to shrink a piece of text.
+
+        Uses the shrink-bot configured via BLOCKBRAIN_SHRINK_BOT_ID +
+        BLOCKBRAIN_SHRINK_AGENT_TASK_ID env vars. Falls back to the judge
+        bot/task if those are not set.
+
+        Args:
+            instruction: The shrink instruction (from _SHRINK_INSTRUCTIONS).
+            content: The text to shrink.
+
+        Returns:
+            The assistant response text (may be empty string on parse failure).
+
+        Raises:
+            BlockbrainAPIError: On non-2xx HTTP response.
+        """
+        bot_id = self._shrink_bot_id or self._judge_bot_id
+        task_id = self._shrink_agent_task_id or self._judge_agent_task_id
+        url = f"{self._base_url}/cortex/completions/v2/user-input"
+        body = {
+            "botId": bot_id,
+            "agentTaskId": task_id,
+            "content": f"{instruction}\n\n<text>{content}</text>",
+            "actionType": "direct-agent",
+            "enableStreaming": False,
+        }
+        resp = requests.post(
+            url,
+            headers=self._headers(),
+            json=body,
+            timeout=self._timeout,
+            allow_redirects=False,  # SEC-F3
+        )
+        self._raise_for_http(resp, op="run_shrink_prompt")
+        data = self._safe_json(resp)
+        out = data.get("content", "")
+        return out if isinstance(out, str) else ""
+
+    def run_user_input(
+        self,
+        *,
+        bot_id: str,
+        agent_task_id: str,
+        user_input: str,
+    ) -> UserInputResponse:
+        """POST /cortex/completions/v2/user-input using a specific agent task.
+
+        Used by PromptEvalHarness to send a test query through a scratch task.
+
+        Args:
+            bot_id: The AUT bot ID.
+            agent_task_id: The scratch agent task ID (created by create_agent_task).
+            user_input: The test query text.
+
+        Returns:
+            UserInputResponse with text, model, and raw response dict.
+
+        Raises:
+            BlockbrainAPIError: On non-2xx HTTP response.
+        """
+        url = f"{self._base_url}/cortex/completions/v2/user-input"
+        body = {
+            "botId": bot_id,
+            "agentTaskId": agent_task_id,
+            "content": user_input,
+            "actionType": "direct-agent",
+            "enableStreaming": False,
+        }
+        resp = requests.post(
+            url,
+            headers=self._headers(),
+            json=body,
+            timeout=self._timeout,
+            allow_redirects=False,  # SEC-F3
+        )
+        self._raise_for_http(resp, op="run_user_input")
+        data = self._safe_json(resp)
+        model_raw = data.get("model", "")
+        return UserInputResponse(
+            text=str(data.get("content", "")),
+            model=str(model_raw) if model_raw else None,
+            raw=data,
+        )
 
     # ---------------------------------------------------------------------------
     # Judge response parsing
