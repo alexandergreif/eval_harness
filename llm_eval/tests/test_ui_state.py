@@ -158,7 +158,8 @@ class TestBuildEvalConfig:
         """build_eval_config() uses UISettings fields."""
         env_no_overrides = {k: v for k, v in os.environ.items()
                             if k not in ("BLOCKBRAIN_API_KEY", "BLOCKBRAIN_BASE_URL",
-                                         "JUDGE_BOT_ID", "JUDGE_AGENT_TASK_ID")}
+                                         "JUDGE_BOT_ID", "JUDGE_AGENT_TASK_ID",
+                                         "BLOCKBRAIN_SHRINK_BOT_ID", "BLOCKBRAIN_SHRINK_AGENT_TASK_ID")}
         env_no_overrides["XDG_CONFIG_HOME"] = str(tmp_config_dir)
 
         with patch.dict(os.environ, env_no_overrides, clear=True):
@@ -180,6 +181,61 @@ class TestBuildEvalConfig:
         assert cfg.judge_agent_task_id == "task-1"
         assert cfg.default_threshold == pytest.approx(0.6)
         assert cfg.db_path == "test.db"
+
+
+class TestBuildEvalConfigV03Fields:
+    """SECONDARY-FIX 6: build_eval_config v0.3 shrink-bot env var coverage."""
+
+    def test_shrink_bot_id_from_env(self, tmp_config_dir: Path) -> None:
+        """BLOCKBRAIN_SHRINK_BOT_ID env var → config.shrink_bot_id set."""
+        env = {
+            "XDG_CONFIG_HOME": str(tmp_config_dir),
+            "BLOCKBRAIN_SHRINK_BOT_ID": "shrink-bot-123",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            from llm_eval_ui.state import UISettings, build_eval_config
+            cfg = build_eval_config(UISettings(base_url="https://example.com"))
+
+        assert cfg.shrink_bot_id == "shrink-bot-123"
+
+    def test_shrink_agent_task_id_from_env(self, tmp_config_dir: Path) -> None:
+        """BLOCKBRAIN_SHRINK_AGENT_TASK_ID env var → config.shrink_agent_task_id set."""
+        env = {
+            "XDG_CONFIG_HOME": str(tmp_config_dir),
+            "BLOCKBRAIN_SHRINK_AGENT_TASK_ID": "shrink-task-456",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            from llm_eval_ui.state import UISettings, build_eval_config
+            cfg = build_eval_config(UISettings(base_url="https://example.com"))
+
+        assert cfg.shrink_agent_task_id == "shrink-task-456"
+
+    def test_shrink_fields_fall_back_to_none_when_env_unset(self, tmp_config_dir: Path) -> None:
+        """shrink_bot_id and shrink_agent_task_id default to None when env vars are unset."""
+        env_without_shrink = {
+            k: v for k, v in os.environ.items()
+            if k not in ("BLOCKBRAIN_SHRINK_BOT_ID", "BLOCKBRAIN_SHRINK_AGENT_TASK_ID")
+        }
+        env_without_shrink["XDG_CONFIG_HOME"] = str(tmp_config_dir)
+
+        with patch.dict(os.environ, env_without_shrink, clear=True):
+            from llm_eval_ui.state import UISettings, build_eval_config
+            cfg = build_eval_config(UISettings(base_url="https://example.com"))
+
+        assert cfg.shrink_bot_id is None
+        assert cfg.shrink_agent_task_id is None
+
+    def test_build_eval_config_no_args_uses_load_settings(self, tmp_config_dir: Path) -> None:
+        """build_eval_config() with no args falls back to load_settings() (TOML or defaults)."""
+        env = {"XDG_CONFIG_HOME": str(tmp_config_dir)}
+        with patch.dict(os.environ, env, clear=False):
+            from llm_eval_ui.state import build_eval_config
+            # Should not raise even with no TOML file present — defaults are used.
+            cfg = build_eval_config()
+
+        # Defaults come from UISettings defaults
+        assert cfg.blockbrain_base_url == "https://blocky.theblockbrain.ai"
+        assert cfg.db_path == "evals.db"
 
 
 # ---------------------------------------------------------------------------

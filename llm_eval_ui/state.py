@@ -162,11 +162,21 @@ def effective_base_url(settings: UISettings) -> str:
 # ---------------------------------------------------------------------------
 
 
-def build_eval_config(settings: UISettings) -> "EvalConfig":  # type: ignore[name-defined]
+def build_eval_config(settings: UISettings | None = None) -> "EvalConfig":  # type: ignore[name-defined]
     """Build an EvalConfig from UISettings + env var overrides.
 
     V0.2-SEC-1 precedence: env > TOML > default.
+
+    v0.3 additions: shrink_bot_id and shrink_agent_task_id from env vars
+    BLOCKBRAIN_SHRINK_BOT_ID / BLOCKBRAIN_SHRINK_AGENT_TASK_ID.
+
+    Args:
+        settings: UISettings to use. If None (default), calls load_settings()
+            to read the TOML config file. Pass an explicit UISettings in tests
+            to avoid touching the filesystem.
     """
+    if settings is None:
+        settings = load_settings()
     from llm_eval.config import EvalConfig
     return EvalConfig(
         blockbrain_base_url=effective_base_url(settings),
@@ -175,6 +185,9 @@ def build_eval_config(settings: UISettings) -> "EvalConfig":  # type: ignore[nam
         judge_agent_task_id=os.environ.get("JUDGE_AGENT_TASK_ID") or settings.judge_agent_task_id,
         default_threshold=settings.default_threshold,
         db_path=settings.db_path,
+        # v0.3 — optimizer shrink-bot (env > None)
+        shrink_bot_id=os.environ.get("BLOCKBRAIN_SHRINK_BOT_ID") or None,
+        shrink_agent_task_id=os.environ.get("BLOCKBRAIN_SHRINK_AGENT_TASK_ID") or None,
     )
 
 
