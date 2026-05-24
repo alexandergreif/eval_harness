@@ -208,3 +208,15 @@
 **Pattern:** `runner.py:run_eval()` docstring (lines 70-96) still says "If mode == 'golden': raise GoldenModeNotImplementedError" and lists `GoldenModeNotImplementedError` in the Raises section. The actual implementation routes to `GoldenRunner` (correct behavior since V0.2). Similarly, `golden.py:157` has a comment "Caller sets this after dataset persistence" but the runner now sets `golden_dataset_id` BEFORE persistence (V0.2-F3 fix).
 
 **Rule:** When a behavioral change is made (e.g., a NotImplementedError stub is replaced with real implementation, or data flow changes), the developer MUST update all docstrings and inline comments in the same changeset. Stale docstrings create false expectations for future maintainers and can mislead callers about exception types.
+
+## 2026-05-24 — fde-planner V0.3 — Socratic Gate clarifications must be traced into the implementation plan
+
+**Pattern:** Two Socratic Gate clarifications (fixture file `sample_optimizer_queries.json` and graceful abort via `cancel_event: threading.Event`) were agreed during requirements but had no corresponding tasks in the implementation plan. The plan was otherwise comprehensive (3410 lines, 30+ tasks), so these were easy to miss.
+
+**Rule:** After writing an implementation plan, cross-reference EVERY Socratic Gate clarification against the plan's task list. Each clarification must map to at least one `[ ]` task. If a clarification describes behavior (e.g., "the UI has a Stop button") but no task implements it, add a `[BLAST-RADIUS]` task immediately. Treat Socratic Gate output as a requirements checklist, not background context.
+
+## 2026-05-24 — fde-planner V0.3 — Spec pseudocode vs plan implementation signatures may intentionally diverge
+
+**Pattern:** The spec's `estimate_cb_cost(model, prompt_text, completion_text)` takes text strings, but the plan's version takes pre-counted token integers `estimate_cb_cost(*, model, prompt_tokens, completion_tokens)` with a separate `count_tokens()` function. This is an intentional improvement (better separation of concerns), not a bug.
+
+**Rule:** When validating a plan against a spec, signature differences in function APIs are acceptable if: (1) the plan explicitly defines the refined signature with tests, (2) the refined API is strictly more composable than the spec's pseudocode, and (3) the plan's UI/integration code demonstrates the composition works end-to-end. Document the divergence in the handoff so the developer knows the plan's version is authoritative.

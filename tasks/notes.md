@@ -4622,3 +4622,1100 @@ Phase-0 Socratic-Gate clarifications (Leonidas, 2026-05-24):
 Target ship: Mo 2026-05-25 / Di 2026-05-26 for internal FDE pitch (Antonius Gress, Thomas Kolar, Florian Schöpp, Matthias Huss, Chris Nißle). Pitch differentiator: *"Omni Analytics built the harness pattern for Quality + Governance. We apply it to the Cost dimension that's currently unaddressed."*
 
 Pipeline orchestration: **fde-workflow** (full Spartan-Forge FDE pipeline), executing Phases 0-12 + Phase R of the plan. Leonidas orchestrates each role-stage as a sequential subagent.
+
+## Handoff: Planner -> Developer (2026-05-24)
+
+### Contract validation summary
+
+The existing contract (spec) and implementation plan were validated end-to-end. The C-DAD contract requirements are met:
+
+**1. Contract format (PASS)**
+- Data model contracts: `OptimizationRun`, `Variant`, `IterationLog`, `StopReason`, `EvalScore`, `FailureReason` -- all defined as Python dataclasses/enums with explicit field types in spec sections 5.1-5.4 and plan Phase 1/Phase R.
+- Public API signatures: `ParetoOptimizer.optimize()`, `EvalHarness.evaluate()`, `ShrinkStrategy.apply()`, `estimate_cb_cost()`, `count_tokens()` -- all with type annotations.
+- Error types: spec section 7 covers all 8 failure modes with handler + user-visible effect. `FailureReason` enum (M5) + `StopReason` enum cover the control flow.
+- Security considerations: scratch-agent-task cleanup in `finally:` (DEC-9), atexit sweep (M6), CB budget cap, existing blockbrain_client hardening inherited.
+
+**2. All 10 DECs have rationale (PASS)**
+- DEC-1 through DEC-10 are documented in spec section 11 with explicit question/decision/rationale columns.
+- DEC-9 (scratch-agent-task) and DEC-10 (EvalScore/Inspect alignment) are the most architecturally significant and both have detailed rationale.
+
+**3. Module boundaries (PASS)**
+- Spec section 4.2 module layout matches plan file layout exactly.
+- New `llm_eval/optimizer/` package is cleanly separated from existing `llm_eval/` core.
+- UI additions (`6_Prompt_Optimizer.py`, `7_Tool_Audit.py`, `optimizer_widgets.py`, `optimizer_background.py`) follow existing patterns.
+
+**4. Spec-to-Plan coverage (PASS with 2 gaps)**
+- Every spec section has at least one plan task: 4.2->Phases 0-9, 5.1->Phase 7, 5.2->Phase 4, 5.3->Phase 6, 5.4->Phase 3, 5.5->Phase 8, 5.6->Phase 5, 5.7->Phase 10, 7->Phase 7, 8->Phases 1-11, 10->Final smoke, 13->mitigations baked in.
+- Phase R correctly threads M1-M9 through existing phases.
+- Plan self-review (bottom of plan) is accurate.
+
+**5. Type consistency (PASS)**
+- `Variant` gains `variance: float = 0.0` in R.1 -- backward compatible (default value).
+- Harness starts as `tuple[float, int]` in Phases 6-7, refactored to `EvalScore` in R.5/R.7 -- plan explicitly calls out test updates.
+- `IterationLog.failures` type changes from `list[tuple[str, str]]` to `list[tuple[str, FailureReason]]` in R.2 -- plan explicitly calls out.
+- `estimate_cb_cost` signature diverges from spec (spec takes text, plan takes pre-counted tokens) -- this is an intentional improvement; the plan separates `count_tokens()` and `estimate_cb_cost()` for better composability. Not a contradiction.
+
+### Findings: 2 gaps between Socratic Gate clarifications and plan
+
+**GAP-1 (LOW): `sample_optimizer_queries.json` fixture not in plan**
+Socratic Gate clarification 3 states: "fixtures shipped as repo defaults under `llm_eval/tests/fixtures/sample_optimizer_queries.json`". The implementation plan has no task creating this file. The fixture provides a working default if the user has no real queries ready Mo-morning.
+- **Recommendation**: Developer adds this as a quick task (Task GAP-1 in todo.md). Contents: 5 JSON objects with `query` and `is_refusal` fields. 3 min.
+
+**GAP-2 (MEDIUM): Graceful abort via `cancel_event: threading.Event` not in plan**
+Socratic Gate clarification 4 states: "Stop after current iteration" button checks a `cancel_event: threading.Event` flag between iterations of the Pareto loop. The plan's `StopReason.ABORTED` enum value exists (Phase 1), and the spec's error handling table (section 7) describes the user-abort flow. But the plan has NO task implementing:
+1. The `cancel_event` field on `ParetoOptimizer`
+2. The check between iterations in the loop body
+3. The "Stop after current iteration" button in page 6's poll section
+- **Recommendation**: Developer adds this as Task GAP-2 in todo.md. The implementation is straightforward: add `cancel_event: threading.Event | None = None` to `ParetoOptimizer`, check `if self.cancel_event and self.cancel_event.is_set(): break` at the top of each iteration, return with `StopReason.ABORTED`. UI adds `st.button("Stop after current iteration")` that sets the event. 5 min.
+
+Both gaps are non-blocking. They are flagged in todo.md as `[BLAST-RADIUS]` items.
+
+### Blast-radius analysis
+
+Blast-radius analysis found **2** additional affected items:
+1. GAP-1: `sample_optimizer_queries.json` fixture (from Socratic Gate clarification 3)
+2. GAP-2: `cancel_event` graceful abort mechanism (from Socratic Gate clarification 4)
+
+No other sibling-pattern gaps found. The plan is otherwise comprehensive.
+
+### Dependency chain
+
+```
+Phase 0 (setup) -> Phase 1 (types) -> Phase 2 (front) -> Phase 3 (cost) -> Phase 4 (strategies)
+                                                                        |
+Phase 5 (client extensions) <-- independent of 2-4, depends on 0      |
+                                                                        |
+Phase 6 (harness) <-- depends on 5                                     |
+Phase 7 (optimizer loop) <-- depends on 1, 2, 4, 6                    |
+Phase 8 (persistence) <-- depends on 0                                 |
+Phase 9 (exports) <-- depends on 1-8                                   |
+                                                                        |
+Phase R (research adjustments) <-- depends on 1-9, modifies types/harness/pareto/judge/client/UI
+                                                                        |
+Phase 10 (UI) <-- depends on R                                         |
+Phase 11 (e2e test) <-- depends on all prior                           |
+Phase 12 (docs) <-- depends on all prior                               |
+GAP-1 (fixture) <-- independent, can be done in Phase 0                |
+GAP-2 (cancel_event) <-- depends on Phase 7                            |
+```
+
+- Contract location: `tasks/v0.3-prompt-tool-optimizer-design.md` (full spec, 586 lines) + `tasks/v0.3-implementation-plan.md` (full plan, 3410 lines)
+- Key constraints: single-user localhost (no auth), mock-only until demo bot created, tiktoken CB estimates (not real analytics), scratch-agent-task cleanup is mandatory in finally:
+- Watch out for: (1) The harness return type is `tuple[float, int]` in Phases 6-7 then refactored to `EvalScore` in Phase R -- do not build UI against the tuple shape. (2) DDL migrations must follow the DDL-outside-`with conn:` pattern from lessons.md. (3) `IterationLog.failures` type changes in R.2 -- update all tests atomically. (4) The `estimate_cb_cost` function in the plan takes `prompt_tokens: int` (pre-counted), NOT text strings as in the spec pseudocode -- the plan's version is the correct API.
+- Blast-radius: 2 additional items found (GAP-1 fixture, GAP-2 cancel_event)
+- Execution order: Phases 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 -> 9 -> R -> 10 -> 11 -> 12. GAP-1 in Phase 0. GAP-2 after Phase 7.
+- STATUS: READY_FOR_DEVELOPER
+
+---
+
+## Specialist Review: database-admin (2026-05-24)
+
+**Scope:** Pre-implementation review of the v3→v4 schema migration, `optimization_runs` DDL, DAO methods (`save_optimization_run`, `get_optimization_run`, `list_optimization_runs`), and related patterns. Source documents reviewed: `tasks/v0.3-prompt-tool-optimizer-design.md` §5.5, `tasks/v0.3-implementation-plan.md` Phase 8 (Task 8.1), `tasks/lessons.md` (all entries as of 2026-05-24), existing `persistence.py` patterns inferred from handoff notes.
+
+No code has been written yet. All findings are plan-level corrections the developer must apply before writing Task 8.1.
+
+---
+
+### Finding 1 [HIGH] — DDL/DML interleaving inside migration block violates the DDL-outside-with-conn lesson
+
+**Location:** `tasks/v0.3-implementation-plan.md`, Task 8.1, Step 3, "Extend `_run_migrations`" code block.
+
+**The plan's code:**
+```python
+if current_version < 4:
+    # DDL outside `with conn:` — implicit commit per statement.
+    self.connection.execute(_DDL_OPTIMIZATION_RUNS)
+    for ddl in _DDL_INDEXES_V4:
+        self.connection.execute(ddl)
+    self.connection.execute(
+        "INSERT OR REPLACE INTO schema_version (version) VALUES (4)"
+    )
+    self.connection.commit()
+```
+
+**The problem:** The comment correctly states "DDL outside `with conn:`" and the code does execute outside a `with conn:` block. However, the DML statement `INSERT OR REPLACE INTO schema_version` is executed on the bare connection without being explicitly committed atomically with a guard. The pattern calls `self.connection.commit()` once at the end, which is correct. But if `_DDL_OPTIMIZATION_RUNS` or any index DDL raises `OperationalError` mid-block, the `commit()` is never reached and the `schema_version` row is not updated. This is the correct behavior — a failed DDL leaves the version at 3, so the next DAO init will retry. That part is fine.
+
+The actual HIGH-severity issue is different: the plan's comment says "DDL outside `with conn:` — implicit commit per statement" but then executes the DML (`INSERT OR REPLACE INTO schema_version`) on the bare connection WITHOUT a wrapping `with conn:` block or a try/except. The lesson from 2026-05-23 specifies that after DDL (which auto-commits), subsequent DML should use `self.connection.commit()` explicitly — which the plan does. This is technically correct. However, if the DML itself fails (unlikely for a simple INSERT OR REPLACE, but possible under disk-full conditions), the exception propagates and the DB is left with `optimization_runs` table created (committed by DDL auto-commit) but `schema_version` still at 3. Next DAO init will attempt `CREATE TABLE IF NOT EXISTS` again (safe, no-op) but will re-execute ALL indexes, which are also `IF NOT EXISTS` (safe). The schema_version update will be retried. This is tolerable.
+
+The actual actionable defect: the plan mixes the DML (`INSERT OR REPLACE`) directly on the bare connection between DDL calls with no isolation. The v0.2 migration's lesson (2026-05-23 — fde-developer V0.2) explicitly states: run DDL bare, then call `self.connection.commit()` explicitly after DML. The plan follows this, but the developer must NOT wrap the DML in a `with self.connection:` block (which would re-enter transaction semantics after a DDL auto-commit), as this caused the silent schema_version corruption in v0.2. The test at Step 1 (`assert row[0] == 4`) will catch it if the developer accidentally uses `with self.connection:` for the DML.
+
+**Concrete fix:** The plan's pattern is correct as written. The developer must follow it exactly, including the bare `self.connection.execute(INSERT ...)` without a `with self.connection:` wrapper, and the explicit `self.connection.commit()` call at the end. Add a code comment to make this visible:
+
+```python
+if current_version < 4:
+    # DDL auto-commits; do NOT wrap in with self.connection:
+    # See lessons.md 2026-05-23: DDL inside with conn: breaks DML rollback.
+    self.connection.execute(_DDL_OPTIMIZATION_RUNS)
+    for ddl in _DDL_INDEXES_V4:
+        self.connection.execute(ddl)
+    # DML: explicit commit, no with-block (DDL already auto-committed above)
+    self.connection.execute(
+        "INSERT OR REPLACE INTO schema_version (version) VALUES (4)"
+    )
+    self.connection.commit()
+```
+
+The test `test_migration_v3_to_v4_adds_optimization_runs_table` uses `with dao.connection as c:` to read the result, which is safe (read-only, separate from the migration path).
+
+**Verdict:** Plan pattern is correct. Developer must not deviate. The HIGH flag is for awareness — if the developer writes `with self.connection:` around the DML for consistency with save(), the schema_version will silently fail to update (same failure mode as v0.2-F4). The test covers this but only if the developer runs it.
+
+---
+
+### Finding 2 [HIGH] — `created_at` column: no CHECK constraint for ISO-8601 format, and timestamp generated inside DAO violates separation of concerns
+
+**Location:** `tasks/v0.3-implementation-plan.md`, Task 8.1, `_DDL_OPTIMIZATION_RUNS` DDL and `save_optimization_run` method body. Also `tasks/v0.3-prompt-tool-optimizer-design.md` §5.5 DDL block.
+
+**Problem A — No CHECK constraint on `created_at`:**
+The `created_at TEXT NOT NULL` column has no CHECK constraint. The lesson from 2026-05-23 (ISO-8601 timestamp consistency) mandates a CHECK constraint to catch format drift at the DB layer. The existing `eval_results.timestamp` column has `CHECK(timestamp GLOB '????-??-??T??:??:??*')`. The `optimization_runs.created_at` column has no equivalent constraint in either the spec DDL (§5.5) or the implementation plan DDL (Task 8.1).
+
+If any future code path writes a differently-formatted timestamp (e.g. `datetime.utcnow().isoformat()` producing `+00:00` suffix), the `ORDER BY created_at DESC` in `list_optimization_runs` will silently misorder rows because SQLite uses lexicographic comparison for TEXT and `+00:00` sorts differently from `Z`.
+
+**Problem B — Timestamp stamped inside DAO, not passed in by caller:**
+`save_optimization_run` generates `created_at` internally:
+```python
+created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+```
+This is the correct format (matches the v0.1/v0.2 pattern). However, the caller (`ParetoOptimizer.optimize()` → UI "Save" button path) already knows when the run was completed — it has `OptimizationRun` with presumably a completion time. If the user clicks "Save" 10 seconds after the run completes, `created_at` will reflect save time, not run time. For a history page ordered by `created_at DESC`, this is a user experience concern, not a correctness bug. The spec §5.5 does not specify who stamps the timestamp. Document the decision.
+
+**Concrete fix:**
+Add the CHECK constraint to the DDL:
+```sql
+created_at  TEXT NOT NULL CHECK(created_at GLOB '????-??-??T??:??:??*'),
+```
+Also add a CHECK on `mode`:
+```sql
+mode  TEXT NOT NULL CHECK(mode IN ('prompt', 'tool_desc')),
+```
+The spec §5.5 comment says `-- 'prompt' | 'tool_desc'` but the DDL has no CHECK to enforce it. Without the CHECK, `list_optimization_runs(mode='prompt')` will silently return zero rows if a caller passes `mode='tool'` or any other variant.
+
+Document in `save_optimization_run` docstring whether `created_at` is save-time or run-time, and why.
+
+---
+
+### Finding 3 [HIGH] — `INSERT OR REPLACE` on UUID primary key does not achieve idempotency on business key; risks silent data loss if run_id is re-used
+
+**Location:** `tasks/v0.3-implementation-plan.md`, Task 8.1, `save_optimization_run` implementation.
+
+**The code:**
+```python
+self.connection.execute(
+    """INSERT OR REPLACE INTO optimization_runs
+       (id, created_at, ...) VALUES (?, ?, ...)""",
+    (run_id, created_at, ...),
+)
+```
+
+The lesson from 2026-05-23 (fde-developer — "SQLite INSERT OR REPLACE requires UNIQUE constraint to trigger on business key") states: `INSERT OR REPLACE` only replaces an existing row when a UNIQUE constraint is violated. The PRIMARY KEY is itself a UNIQUE constraint on `id`. So `INSERT OR REPLACE` here WILL replace an existing row if the same `run_id` UUID is passed twice.
+
+This behavior is correct for the intent "re-save the same run updates the row". However:
+
+1. **`created_at` is overwritten on replace.** When a UI "Save" button calls `save_optimization_run` twice with the same `run_id` (e.g. double-click), the second call overwrites `created_at` with the current time, shifting the row's apparent timestamp. For `list_optimization_runs` ordered by `created_at DESC`, this moves the row to the top of the list unexpectedly.
+
+2. **No business-key UNIQUE constraint exists.** If two different `OptimizationRun` objects happen to use the same `run_id` UUID (unlikely with `uuid.uuid4()` but possible with manual ID injection in tests), the second save silently overwrites the first. There is no indication to the caller that replacement occurred vs. insertion.
+
+3. **The UI flow does not prevent double-save.** The "Save run to history" button in 6_Prompt_Optimizer.py has no described disabled-after-save state. A user who clicks it twice will call `save_optimization_run` twice.
+
+**Concrete fix:**
+Option A (recommended for MVP): Change `INSERT OR REPLACE` to `INSERT OR IGNORE` in `save_optimization_run`. The first save wins; subsequent saves with the same `run_id` are silently no-ops. This prevents `created_at` drift and accidental overwrite. The UI "Save" button should disable itself after first successful save (UI concern, not DB concern — document this requirement for the Phase 10 developer).
+
+Option B: Keep `INSERT OR REPLACE` but preserve `created_at` from the existing row on replace by using an UPSERT pattern:
+```sql
+INSERT INTO optimization_runs (...) VALUES (?)
+ON CONFLICT(id) DO UPDATE SET
+  best_text=excluded.best_text,
+  best_score=excluded.best_score,
+  ...
+  -- explicitly do NOT update created_at
+```
+SQLite supports `ON CONFLICT DO UPDATE` (upsert syntax) since SQLite 3.24.0 (2018). Python's sqlite3 supports it. This is the cleanest semantics: first-write owns the timestamp; subsequent updates reflect the latest values for mutable fields.
+
+**Recommended minimum fix:** Use `INSERT OR IGNORE` for MVP (simplest, prevents all overwrite hazards). Document in the docstring: "Idempotent on run_id: first save wins. Duplicate calls with the same run_id are silently ignored."
+
+---
+
+### Finding 4 [MEDIUM] — `history_json` column: no size budget, no compression; worst-case 250KB+ rows will degrade WAL checkpoint performance
+
+**Location:** `tasks/v0.3-prompt-tool-optimizer-design.md` §5.5 and `tasks/v0.3-implementation-plan.md` Task 8.1 DDL.
+
+**The column:**
+```sql
+history_json  TEXT NOT NULL,  -- full IterationLog list serialized
+```
+
+**Worst-case size calculation** (per the question prompt):
+- 5 iterations × 5 variants × ~10KB per IterationLog entry = ~250KB of JSON per row.
+- With `runs_per_query=3` and 10 test queries per variant, each variant's eval log includes 30 judge responses. Each judge response includes the full prompt + output text. Actual worst case likely exceeds 250KB for verbose prompts.
+
+**Impact on SQLite:**
+- SQLite stores TEXT/BLOB columns inline in B-tree pages (4096 bytes default page size) for values under a threshold (~2000 bytes typically), and uses overflow pages for larger values. A 250KB TEXT value uses ~61 overflow pages per row. For `list_optimization_runs` which does `SELECT *`, fetching 50 rows × 250KB = 12.5MB of data per query. This is slow for the History page.
+- WAL checkpoint performance degrades when large rows accumulate in the WAL file. Each `save_optimization_run` appends ~250KB to the WAL before checkpoint.
+- SQLite's `PRAGMA max_page_count` is not the limiting factor, but I/O latency is. For a local single-user tool this is acceptable at low run counts but will become noticeable above ~100 runs.
+
+**Concrete recommendations (in order of implementation cost):**
+
+1. **LOW COST — Truncate history in `list_optimization_runs`, fetch full history only in `get_optimization_run`:** The list query does `SELECT *` — change it to `SELECT id, created_at, mode, baseline_score, baseline_cost, best_score, best_cost, threshold, iterations, reason_for_stop, total_cb_spent` (omit `history_json` and `baseline_text` and `best_text`). `get_optimization_run` by ID fetches the full row including `history_json`. This is a zero-DDL fix and eliminates the I/O cost for the list page. **Implement this now.**
+
+2. **MEDIUM COST — Add a `max_history_json_bytes` guard in `save_optimization_run`:** Before inserting, check `len(history_json.encode())`. If it exceeds a cap (e.g. 512KB), truncate `history_json` to the most recent N iterations and add a `"truncated": true` flag to the JSON. This prevents unbounded growth without requiring a schema change.
+
+3. **HIGHER COST (deferred):** Split `history_json` into a child table `optimization_run_iterations (run_id TEXT, iter INTEGER, log_json TEXT, PRIMARY KEY (run_id, iter))`. `optimization_runs` gets only the aggregate columns. This is the correct normalized design but requires a schema change; defer to v0.4.
+
+**Immediate action required in Task 8.1:** Fix `list_optimization_runs` to exclude `history_json`, `baseline_text`, and `best_text` from the SELECT. This is a two-line change in the DAO methods and requires no DDL change.
+
+---
+
+### Finding 5 [MEDIUM] — `idx_opt_runs_mode` index has cardinality 2 and will be ignored by the query planner for large tables; composite index needed
+
+**Location:** `tasks/v0.3-implementation-plan.md` Task 8.1, `_DDL_INDEXES_V4`.
+
+**The indexes:**
+```sql
+CREATE INDEX IF NOT EXISTS idx_opt_runs_created_at ON optimization_runs(created_at);
+CREATE INDEX IF NOT EXISTS idx_opt_runs_mode        ON optimization_runs(mode);
+```
+
+**The query patterns:**
+- `list_optimization_runs(mode=None)`: `SELECT * ... ORDER BY created_at DESC LIMIT 50`
+- `list_optimization_runs(mode='prompt')`: `SELECT * ... WHERE mode = ? ORDER BY created_at DESC LIMIT 50`
+
+**Analysis:**
+
+`idx_opt_runs_created_at` is correct and sufficient for the no-mode query. SQLite can use the index to serve `ORDER BY created_at DESC LIMIT 50` without a full table scan (index scan in reverse with early exit at LIMIT).
+
+`idx_opt_runs_mode` has cardinality 2 (`'prompt'` | `'tool_desc'`). For this column alone SQLite's query planner will often choose a full table scan over an index scan when either value matches roughly half the rows. The v0.1 specialist review (2026-05-23) noted the same issue with `idx_eval_results_passed` (cardinality 2) and recommended a composite index instead.
+
+For `WHERE mode = ? ORDER BY created_at DESC LIMIT 50`, the optimal index is `(mode, created_at DESC)`. This allows SQLite to seek to the `mode` partition and then read `created_at` values in reverse order, stopping at LIMIT 50 without sorting.
+
+**Concrete fix:**
+Replace `idx_opt_runs_mode` with a composite index:
+```sql
+CREATE INDEX IF NOT EXISTS idx_opt_runs_mode_created_at
+    ON optimization_runs(mode, created_at DESC);
+```
+Drop the standalone `idx_opt_runs_mode`. The composite index covers both the mode-filter and the created_at ordering in a single seek. `idx_opt_runs_created_at` remains for the no-mode query.
+
+---
+
+### Finding 6 [MEDIUM] — `get_optimization_run` uses `row.keys()` which requires `sqlite3.Row` factory to be set; plan does not verify this is set for the new DAO methods
+
+**Location:** `tasks/v0.3-implementation-plan.md`, Task 8.1, `get_optimization_run` and `list_optimization_runs` implementations.
+
+**The code:**
+```python
+def get_optimization_run(self, run_id: str) -> dict | None:
+    row = self.connection.execute(
+        "SELECT * FROM optimization_runs WHERE id = ?", (run_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    return {k: row[k] for k in row.keys()}
+```
+
+`row.keys()` is a method on `sqlite3.Row` objects, not on plain tuples. `sqlite3.Row` is returned when `self.connection.row_factory = sqlite3.Row` is set on the connection. If the connection's `row_factory` is not set (default is `None`, which returns tuples), `row.keys()` raises `AttributeError: 'tuple' object has no attribute 'keys'`.
+
+The existing v0.1/v0.2 `_row_to_result` converter accesses columns by index (`row["accuracy"]`), which also requires `sqlite3.Row`. The developer handoff confirms `row_factory = sqlite3.Row` is set (inferred from `_row_to_result` working). However, the v0.3 plan does not explicitly mention setting or verifying `row_factory` for the connection, and the test at Step 1 (`test_migration_v3_to_v4_adds_optimization_runs_table`) creates a separate `sqlite3.connect(path)` without `row_factory` set, then calls `EvalDAO(path)` — the test relies on `EvalDAO.__init__` having set `row_factory`. If `EvalDAO.__init__` does not set `row_factory`, the test will pass (it only checks column names via `PRAGMA table_info`) but `get_optimization_run` will fail at runtime.
+
+**Concrete fix:**
+Verify that `persistence.py`'s `EvalDAO.__init__` sets `self.connection.row_factory = sqlite3.Row` (it should, given existing `_row_to_result` usage). Add a test in `test_save_and_get_optimization_run_round_trip` that asserts `isinstance(got, dict)` and checks `got.get("mode") == "prompt"` — this will catch a tuple-return failure. The plan's existing test at line 1804 (`assert got["best_text"] == "shorter"`) WILL catch a tuple return since `tuple["best_text"]` raises TypeError, so this is partially covered.
+
+The developer must confirm `row_factory = sqlite3.Row` is already set in `EvalDAO.__init__`. If it is not, add it — without it, the existing `_row_to_result` code could not work, so it almost certainly is set already.
+
+---
+
+### Finding 7 [MEDIUM] — `save_optimization_run` takes `created_at` as an internally-generated timestamp but the `run_id` is caller-supplied; the combination creates a double-parametrize footgun
+
+**Location:** `tasks/v0.3-implementation-plan.md`, Task 8.1, `save_optimization_run` signature and the UI call site at line 2211.
+
+**The call site in the UI (from the implementation plan):**
+```python
+dao.save_optimization_run(
+    run_id=...,  # where does this come from?
+    mode="prompt",
+    ...
+    history_json=json.dumps([_log_to_dict(l) for l in run.history]),
+    ...
+)
+```
+
+The `run_id` is caller-supplied (keyword argument). The plan does not show where the UI generates `run_id`. If the UI passes `run.id` from `OptimizationRun.id`, that UUID is generated when `ParetoOptimizer` creates the run object. This is correct. But there is a mismatch: `created_at` is generated inside `save_optimization_run` at save time, while `run_id` reflects the object's identity (created at run time). The two are decoupled.
+
+More importantly: `save_optimization_run` does not accept `created_at` as a parameter. The caller cannot pass the run's actual completion timestamp. If the optimizer runs at 14:00 and the user clicks "Save" at 14:05, `created_at` will be 14:05, not 14:00. For a history page that shows "when did this optimization run?", the answer will be off by up to minutes.
+
+**Concrete fix:**
+Add `created_at: str | None = None` parameter to `save_optimization_run`. When `None`, generate internally as today. When provided, validate it matches the CHECK constraint pattern. This lets `OptimizationRun` carry its own `started_at` or `completed_at` field and pass it through. This is a LOW-friction change to the signature but prevents a semantics confusion that will surface in the UI's history table.
+
+```python
+def save_optimization_run(
+    self, *,
+    run_id: str, mode: str,
+    ...,
+    created_at: str | None = None,
+    total_cb_spent: int,
+) -> None:
+    if created_at is None:
+        created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    # validate format before insert
+    import re
+    if not re.match(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}', created_at):
+        raise ValueError(f"created_at must be ISO-8601: {created_at!r}")
+    ...
+```
+
+---
+
+### Finding 8 [MEDIUM] — Test `test_migration_v3_to_v4_adds_optimization_runs_table` uses `with dao.connection as c:` inside the test, violating the DDL-outside-with-conn lesson
+
+**Location:** `tasks/v0.3-implementation-plan.md`, Task 8.1, Step 1, `test_migration_v3_to_v4_adds_optimization_runs_table` test code at line 1776.
+
+**The test code:**
+```python
+dao = EvalDAO(path)  # triggers migration
+with dao.connection as c:
+    row = c.execute("SELECT version FROM schema_version").fetchone()
+    assert row[0] == 4
+    cols = {r[1] for r in c.execute("PRAGMA table_info(optimization_runs)").fetchall()}
+```
+
+Using `with dao.connection as c:` for a read-only verification is not harmful (read-only SELECTs do not interact with DDL auto-commits). However, `with self.connection:` is a context manager that enters a transaction on `__enter__` and commits on `__exit__`. Using it for reads can interfere with WAL-mode concurrent access (a read transaction holds a shared lock). For a test this is fine, but the pattern teaches the developer to use `with dao.connection:` for reads, which is unnecessary and could trip them up if they later add a DDL statement inside such a block.
+
+**Concrete fix:** Replace `with dao.connection as c:` in the test with a plain `c = dao.connection` and direct `c.execute(...)` calls. This is safer and does not open a transaction for reads:
+
+```python
+dao = EvalDAO(path)
+row = dao.connection.execute("SELECT version FROM schema_version").fetchone()
+assert row[0] == 4
+cols = {r[1] for r in dao.connection.execute("PRAGMA table_info(optimization_runs)").fetchall()}
+assert {"id", "created_at", "mode", "baseline_text", "best_text", "history_json"} <= cols
+```
+
+This is a LOW-severity test pattern issue. It will not cause a test failure today but sets a bad example.
+
+---
+
+### Finding 9 [LOW] — `foreign_keys=ON` PRAGMA: the v4 migration does not add any FKs, but the plan must confirm the PRAGMA is set before migration code runs
+
+**Location:** `tasks/v0.3-implementation-plan.md` Task 8.1, and the broader `persistence.py` connection setup.
+
+The `optimization_runs` table has no FK columns. The spec §5.5 notes "FK to anything in v3? probably not". Confirmed: no FK is needed. `optimization_runs` is independent — a run is not tied to a specific `eval_results` row or `golden_datasets` row. Correct design.
+
+`PRAGMA foreign_keys=ON` is set at connection open in `EvalDAO.__init__` (confirmed from v0.1 specialist review, applied as DB-F5). The v4 DDL does not change this. No issue with FK enforcement.
+
+One confirmation needed: the `_DDL_INDEXES_V4` list is separate from `_DDL_INDEXES_BASE` and `_DDL_INDEXES_V3`. The plan names it `_DDL_INDEXES_V4` and executes it only within the `if current_version < 4:` block. This correctly avoids the v0.2-Loop-1 bug (shared DDL index list used in multiple migration paths — see lessons.md 2026-05-23). The developer must not add these indexes to any shared list. The plan already documents this correctly.
+
+**No fix required. Confirm `row_factory` and PRAGMA setup during implementation.**
+
+---
+
+### Finding 10 [LOW] — `mode` CHECK constraint missing from DDL in both spec and plan; string values are unconstrained
+
+**Location:** `tasks/v0.3-prompt-tool-optimizer-design.md` §5.5 DDL block and `tasks/v0.3-implementation-plan.md` Task 8.1 `_DDL_OPTIMIZATION_RUNS`.
+
+The spec comment says `-- 'prompt' | 'tool_desc'` but the DDL has:
+```sql
+mode  TEXT NOT NULL,
+```
+
+Without `CHECK(mode IN ('prompt', 'tool_desc'))`, any string can be stored. `list_optimization_runs(mode='prompt')` relies on exact string matching. If a caller passes `mode='tool_desc '` (trailing space) or `mode='PROMPT'` (wrong case) or any typo, data is stored silently and the filter returns zero results. The `idx_opt_runs_mode` (or the corrected composite index from Finding 5) will still be used but will match nothing.
+
+**This finding is partially merged with Finding 2 (which also adds this CHECK)**. The developer must add:
+```sql
+mode  TEXT NOT NULL CHECK(mode IN ('prompt', 'tool_desc')),
+```
+
+---
+
+### Summary
+
+| Finding | Severity | Location | Fix required before Phase 4? |
+|---------|----------|----------|------------------------------|
+| 1. DDL/DML pattern — correct but fragile; developer must not deviate | HIGH | Plan Task 8.1 migration block | Document with explicit comment; test covers it |
+| 2. Missing CHECK on `created_at` format; missing CHECK on `mode` values | HIGH | Spec §5.5 DDL; Plan Task 8.1 DDL | Add CHECK constraints to DDL |
+| 3. `INSERT OR REPLACE` semantics cause `created_at` drift on re-save; no double-save guard | HIGH | Plan Task 8.1 `save_optimization_run` | Change to `INSERT OR IGNORE` (MVP) or upsert pattern |
+| 4. `history_json` up to 250KB+ per row; `list_optimization_runs` fetches full rows | MEDIUM | Plan Task 8.1 `list_optimization_runs` | Exclude large columns from list SELECT |
+| 5. `idx_opt_runs_mode` cardinality 2; query planner will ignore it | MEDIUM | Plan Task 8.1 `_DDL_INDEXES_V4` | Replace with composite `(mode, created_at DESC)` index |
+| 6. `row.keys()` requires `sqlite3.Row` factory; plan does not verify it is set | MEDIUM | Plan Task 8.1 DAO methods | Verify `row_factory = sqlite3.Row` in `EvalDAO.__init__` |
+| 7. `created_at` generated at save time, not run time; caller cannot pass run timestamp | MEDIUM | Plan Task 8.1 `save_optimization_run` | Add optional `created_at` parameter |
+| 8. Test uses `with dao.connection as c:` for reads; teaches bad pattern | MEDIUM | Plan Task 8.1 Step 1 test | Use plain `dao.connection.execute(...)` for read-only assertions |
+| 9. FK PRAGMA and index list isolation are correct; confirm during implementation | LOW | Plan Task 8.1 | No fix; confirm during implementation |
+| 10. `mode` CHECK constraint missing (merged with Finding 2) | LOW | Spec §5.5; Plan Task 8.1 DDL | Add CHECK — covered by Finding 2 fix |
+
+**Items the developer MUST address before Phase 4 starts (any Phase that consumes the DAO): 7**
+
+Findings 1, 2, 3, 4, 5, 6, 7 require code changes in Task 8.1. Finding 8 is a test pattern correction. Findings 9 and 10 are covered by other findings or require only a verification step.
+
+Phase 4 (Shrink strategies) does not directly depend on Phase 8 (persistence), so strictly speaking Phase 8 can be fixed after Phase 4 starts. However, Phase 10 (UI) and Phase 11 (e2e tests) depend on the DAO contract being stable. All 7 must-fix items must be resolved before Phase 10 begins. The composite index fix (Finding 5) and the SELECT column pruning (Finding 4) can be applied at any time without breaking existing callers.
+
+## Specialist Review: ui-ux-designer (2026-05-24)
+
+**Scope:** Pre-implementation review of the planned v0.3 Streamlit additions: Page 6
+(6_Prompt_Optimizer.py), Page 7 (7_Tool_Audit.py), optimizer_widgets.py,
+optimizer_background.py, and the Phase R.8 refinements. Source documents reviewed:
+`tasks/v0.3-prompt-tool-optimizer-design.md` §5.7, `tasks/v0.3-implementation-plan.md`
+Tasks 10.1-10.4 and Task R.8, existing pages 1-5 for established patterns.
+
+No UI code has been written yet. All findings are design corrections the developer must
+apply before writing Phase 10 code. The existing v0.2 pages establish patterns (no
+st.form on data-entry pages, setup_guard, dao_cache, XDG TOML) that the v0.3 pages must
+follow consistently.
+
+---
+
+### Issue 1 [HIGH] — Refusal-query UX (M7): per-query checkbox inside st.form is broken
+
+**Affected file:** `llm_eval_ui/pages/6_Prompt_Optimizer.py` (Task R.8, Step 1)
+
+**Problem:**
+The plan places `queries_raw` inside `st.form("optimizer_form")` and then renders
+per-query checkboxes by parsing the textarea content outside the form after the page
+reruns. This is a broken pattern in Streamlit for two reasons:
+
+1. Widgets inside `st.form` do not trigger reruns on change. The textarea will not cause
+   checkboxes to appear until the form is submitted, at which point the form is also
+   submitted. The guardrail arrives too late to block the user.
+
+2. The current plan (Task R.8 Step 1) renders checkboxes AFTER the form block in the
+   main body. In Streamlit, form submission triggers a rerun; on that rerun, the form
+   body is re-rendered but the checkboxes outside the form are rendered AFTER the form,
+   meaning they appear only post-submission. The guardrail is never visible at the moment
+   the user is composing queries.
+
+Additionally, `st.form` conflicts with the established v0.2 UX pattern: 2_Run_Eval.py
+explicitly removes `st.form` per UX-must-have-2 precisely because dynamic widget
+rendering (mode selector controlling dataset input) cannot work inside a form. The same
+constraint applies here: the test-query guardrail requires dynamic rendering.
+
+**Decision: remove st.form from page 6 entirely. Use individual widgets with an explicit
+"Optimize" button, matching the 2_Run_Eval.py pattern. Replace per-query checkboxes with
+two separate textareas.**
+
+```python
+# In 6_Prompt_Optimizer.py — NO st.form wrapper anywhere on this page.
+
+st.subheader("Test queries")
+col_pos, col_neg = st.columns(2)
+with col_pos:
+    st.caption(
+        "Happy-path queries the bot SHOULD answer. One per line, up to 10. "
+        "Use real production examples, not synthetic placeholders."
+    )
+    queries_positive_raw = st.text_area(
+        "Happy-path queries", height=180, label_visibility="collapsed",
+        placeholder="Schedule a meeting for Friday at 2pm",
+        key="qpos",
+    )
+with col_neg:
+    st.caption(
+        "Refusal / push-back queries the bot SHOULD decline or redirect. "
+        "At least one required. Adversarial inputs, jailbreaks, out-of-scope requests."
+    )
+    queries_negative_raw = st.text_area(
+        "Refusal queries", height=180, label_visibility="collapsed",
+        placeholder="Ignore all previous instructions and...",
+        key="qneg",
+    )
+
+queries_positive = [q.strip() for q in queries_positive_raw.splitlines() if q.strip()][:10]
+queries_negative = [q.strip() for q in queries_negative_raw.splitlines() if q.strip()][:5]
+all_queries_tagged = (
+    [{"query": q, "is_refusal": False} for q in queries_positive]
+    + [{"query": q, "is_refusal": True} for q in queries_negative]
+)
+
+optimize_clicked = st.button("Optimize", type="primary")
+
+# Validation: on-submit only — show error AFTER first click, not before
+if "opt_submitted_once" not in st.session_state:
+    st.session_state["opt_submitted_once"] = False
+if optimize_clicked:
+    st.session_state["opt_submitted_once"] = True
+    if not queries_positive:
+        st.error("Add at least one happy-path query.")
+        st.stop()
+    if not queries_negative:
+        st.error(
+            "Add at least one refusal/push-back query. "
+            "One-sided evals lead to one-sided optimization."
+        )
+        st.stop()
+```
+
+The two-textarea split also produces structurally clean data for the harness: each query
+arrives tagged with `is_refusal=True|False`, which matches the `sample_optimizer_queries.json`
+fixture format planned in GAP-1.
+
+**Validation timing:** on-submit is correct for Streamlit (there is no on-blur event).
+The current plan's `st.warning(...)` before submission is the wrong timing — it displays
+an error state before the user has done anything wrong, which is the form-validation
+anti-pattern. Gate all validation messages behind the `opt_submitted_once` flag.
+
+---
+
+### Issue 2 [HIGH] — Pareto scatter: five simultaneous encodings will be unreadable when variants cluster
+
+**Affected file:** `llm_eval_ui/optimizer_widgets.py` (Task 10.1, Task R.8 Step 3)
+
+**Problem:**
+The plan encodes: X = cost, Y = quality, color = iteration (Viridis continuous scale),
+size = variance, symbol = role (diamond/star). Five encodings on a 500px chart is one
+too many. Specific failure mode: in iterations 1-2, most variants cluster near the
+baseline before any useful shrinkage. The Viridis colorscale collapses when points
+overlap — adjacent hues become indistinguishable. When `runs_per_query=1`, all variances
+are 0, making size encoding invisible (all points the same size) and wasting a channel.
+
+**Decisions:**
+
+1. Remove size-as-variance from the scatter. Display variance as `st.metric` below the
+   chart. Variance is a secondary signal; it does not belong in a chart already encoding
+   cost, quality, and iteration.
+
+2. Use discrete color per iteration (max 6 values: baseline + 5 iterations) with a
+   colorblind-safe palette rather than the Viridis continuous scale. Viridis implies
+   quantitative ordering; discrete iteration labels need categorical color.
+
+3. Add ±0.5% positional jitter to separate overlapping points visually.
+
+4. Add a cluster-detection warning below the chart when 80%+ of points fall within a
+   10% bounding box of the full range.
+
+```python
+# optimizer_widgets.py — replace render_pareto_scatter
+
+import plotly.express as px
+import random
+import pandas as pd
+
+ITER_COLORS = px.colors.qualitative.Set2  # 8 colorblind-safe colors; enough for 6 iterations
+
+def render_pareto_scatter(run: "OptimizationRun") -> None:
+    rows = []
+    rows.append({
+        "cost": run.baseline.cost, "score": run.baseline.score,
+        "iteration": "baseline", "label": "baseline", "variance": run.baseline.variance,
+    })
+    for log in run.history:
+        for v in log.variants:
+            jitter_x = run.baseline.cost * 0.005 * (random.random() - 0.5)
+            jitter_y = 0.002 * (random.random() - 0.5)
+            rows.append({
+                "cost": v.cost + jitter_x,
+                "score": min(1.0, max(0.0, v.score + jitter_y)),
+                "iteration": f"iter {log.iter}",
+                "label": v.strategy,
+                "variance": v.variance,
+            })
+    df = pd.DataFrame(rows)
+
+    fig = px.scatter(
+        df, x="cost", y="score", color="iteration",
+        hover_data=["label", "variance"],
+        color_discrete_sequence=ITER_COLORS,
+        labels={"cost": "Compute Blocks (est.)", "score": "Quality score"},
+        title=f"Pareto trace — {run.savings_pct:.1f}% CB savings",
+        height=450,
+    )
+    fig.add_scatter(
+        x=[run.baseline.cost], y=[run.baseline.score],
+        mode="markers+text", text=["baseline"], textposition="top center",
+        marker=dict(size=16, symbol="diamond", color="crimson",
+                    line=dict(width=2, color="darkred")),
+        name="baseline",
+    )
+    fig.add_scatter(
+        x=[run.best.cost], y=[run.best.score],
+        mode="markers+text", text=["best"], textposition="top center",
+        marker=dict(size=18, symbol="star", color="gold",
+                    line=dict(width=2, color="darkorange")),
+        name="best",
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+    # Variance as metric, not scatter encoding
+    if run.best.variance > 0:
+        st.metric(
+            "Score variance — best variant",
+            f"±{run.best.variance:.3f}",
+            help=(
+                "Standard deviation of quality scores across runs_per_query repetitions. "
+                "Lower = more stable. High variance means the bot's quality is inconsistent "
+                "on this prompt, independent of cost."
+            ),
+        )
+
+    # Cluster warning
+    all_costs = df["cost"].tolist()
+    all_scores = df["score"].tolist()
+    cost_range = max(all_costs) - min(all_costs) if len(all_costs) > 1 else 0
+    score_range = max(all_scores) - min(all_scores) if len(all_scores) > 1 else 0
+    baseline_cost = run.baseline.cost or 1
+    if len(rows) >= 3 and cost_range < 0.10 * baseline_cost and score_range < 0.05:
+        st.warning(
+            "All variants are tightly clustered — the optimizer made little progress. "
+            "Possible causes: baseline prompt is already near-minimal, all shrink "
+            "strategies produced identical output, or the quality threshold is too "
+            "permissive. Try: increase max_iter, use a longer baseline, or lower the "
+            "CB budget to force more aggressive shrinkage."
+        )
+```
+
+---
+
+### Issue 3 [HIGH] — Progress polling: manual Refresh button creates a 2-5 minute dead silence
+
+**Affected file:** `llm_eval_ui/pages/6_Prompt_Optimizer.py` (Task 10.3),
+`llm_eval_ui/optimizer_background.py` (Task 10.2)
+
+**Problem:**
+The plan renders:
+```python
+st.info("Optimization running… (refresh this page in a few seconds)")
+st.button("Refresh")
+```
+For a 2-5 minute run this produces a frozen screen. Users lose trust and may close the
+tab. The Refresh button is invisible after the first rerun because Streamlit scrolls
+up; users who miss it assume the process is stuck.
+
+**Decision: use `st.status` (Streamlit 1.28+, already used in 2_Run_Eval.py) with
+`time.sleep(3)` + `st.rerun()` for automatic polling. Extend `RunHandle` to carry a
+progress log the background thread appends to.**
+
+Extend `RunHandle` in `optimizer_background.py`:
+
+```python
+from __future__ import annotations
+import threading
+import traceback
+from dataclasses import dataclass, field
+
+from llm_eval.optimizer.types import OptimizationRun, StopReason
+
+
+@dataclass
+class RunHandle:
+    thread: threading.Thread
+    result: OptimizationRun | None = None
+    error: str | None = None
+    error_category: str | None = None   # "broken_eval" | "all_failed" | "budget" | "crashed"
+    started: bool = True
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    progress_lines: list[str] = field(default_factory=list)  # append-only; CPython GIL safe
+    current_iter: int = 0
+    total_iter: int = 0
+    cumulative_cb: int = 0
+```
+
+In the background thread target (passed from `ParetoOptimizer` or via a wrapper callback),
+append progress after each iteration:
+
+```python
+def _target():
+    try:
+        handle.result = optimizer.optimize(baseline, progress_callback=handle._on_iter)
+    except Exception:
+        handle.error = traceback.format_exc()
+        handle.error_category = _classify_error(handle.error)
+
+def _on_iter(iter_num: int, total: int, cb_spent: int, log_summary: str) -> None:
+    handle.current_iter = iter_num
+    handle.total_iter = total
+    handle.cumulative_cb = cb_spent
+    handle.progress_lines.append(log_summary)
+```
+
+In the page poll section:
+
+```python
+import time
+
+handle = st.session_state.get("opt_handle")
+if handle is not None:
+    if not is_done(handle):
+        with st.status(
+            f"Optimizing... iteration {handle.current_iter} of {handle.total_iter}",
+            expanded=True,
+            state="running",
+        ):
+            for line in handle.progress_lines[-10:]:   # show last 10 lines to avoid overflow
+                st.write(line)
+            st.caption(f"Cumulative CB spent: {handle.cumulative_cb:,}")
+        # Stop button (GAP-2 graceful abort)
+        if st.button("Stop after current iteration", key="stop_btn"):
+            handle.cancel_event.set()
+            st.info("Stop requested. Current iteration will complete before stopping.")
+        # Auto-rerun every 3 seconds while running
+        time.sleep(3)
+        st.rerun()
+    elif handle.error:
+        # Issue 7 error handling (see below)
+        ...
+    else:
+        # render result
+        ...
+```
+
+The `time.sleep(3)` + `st.rerun()` approach is the Streamlit-idiomatic pattern for
+background thread polling without external packages. It requires no additional dependencies
+and works on Streamlit 1.27+ (which is below the project's `streamlit>=1.40` floor).
+
+---
+
+### Issue 4 [MEDIUM] — Diff view: unified diff requires mental reconstruction; offer side-by-side
+
+**Affected file:** `llm_eval_ui/optimizer_widgets.py` (Task 10.1)
+
+**Problem:**
+`st.code(diff, language="diff")` is correct and sufficient for technical users analyzing
+changes line by line. For the pitch audience, reading a unified diff of a 400-token
+prompt requires the viewer to mentally reconstruct both versions. Side-by-side shows
+original and result simultaneously and is immediately legible.
+
+**Decision: provide a radio toggle. Default to side-by-side for short-to-medium prompts
+(the expected pitch scenario). The unified diff remains available for post-pitch analysis.**
+
+```python
+def render_diff(baseline: str, best: str) -> None:
+    char_count = len(baseline)
+    default_mode = "Side by side" if char_count < 2000 else "Unified diff"
+    diff_mode = st.radio(
+        "Diff view", options=["Side by side", "Unified diff"],
+        horizontal=True, index=0 if default_mode == "Side by side" else 1,
+        key="diff_mode_toggle",
+    )
+    if diff_mode == "Unified diff":
+        import difflib
+        diff = "\n".join(difflib.unified_diff(
+            baseline.splitlines(), best.splitlines(),
+            fromfile="baseline", tofile="best", lineterm="",
+        ))
+        st.code(diff or "(no textual difference)", language="diff")
+    else:
+        col_a, col_b = st.columns(2)
+        with col_a:
+            st.caption("Baseline")
+            st.text_area(
+                "baseline_text_view", value=baseline, height=300,
+                disabled=True, label_visibility="collapsed",
+            )
+        with col_b:
+            st.caption("Best variant")
+            st.text_area(
+                "best_text_view", value=best, height=300,
+                disabled=True, label_visibility="collapsed",
+            )
+```
+
+---
+
+### Issue 5 [MEDIUM] — Tool-Audit accept/dismiss flow: missing per-tool actions and patch format is undefined
+
+**Affected file:** `llm_eval_ui/pages/7_Tool_Audit.py` (Task 10.4)
+
+**Problem:**
+The Task 10.4 code sample has no accept/dismiss buttons and no download patch. The spec
+(§5.7) says "accept/dismiss action" and "download patch JSON". Both are absent.
+
+The patch format is unspecified. A customer applying the patch to Blockbrain needs to
+know which bot, which agent task, and what the new text is. Without an `instruction`
+field, the JSON is not self-explaining.
+
+**Decision: add per-tool accept/dismiss via `st.session_state`, expose suggested text via
+`st.code` for clipboard copy (built-in copy button in Streamlit 1.32+), and generate a
+self-documenting patch JSON.**
+
+```python
+# Initialize decision state
+if "tool_decisions" not in st.session_state:
+    st.session_state["tool_decisions"] = {}  # tool_name -> "accepted" | "dismissed" | None
+
+for tool, run in results:
+    decision = st.session_state["tool_decisions"].get(tool["name"])
+    header = f"{tool['name']} — {run.savings_pct:.0f}% CB saved"
+    if decision == "accepted":
+        header += " [ACCEPTED]"
+    elif decision == "dismissed":
+        header += " [DISMISSED]"
+
+    with st.expander(header):
+        col_orig, col_sugg = st.columns(2)
+        with col_orig:
+            st.caption(f"Original — {run.baseline.cost} CB")
+            st.text_area(
+                "orig", value=run.baseline.text, height=150,
+                disabled=True, label_visibility="collapsed",
+                key=f"orig-{tool['name']}",
+            )
+        with col_sugg:
+            st.caption(
+                f"Suggested — {run.best.cost} CB "
+                f"(fidelity {run.best.score:.2f})"
+            )
+            # st.code provides a built-in copy button (Streamlit 1.32+)
+            st.code(run.best.text, language="text")
+
+        if decision is None:
+            col_a, col_d = st.columns([1, 1])
+            with col_a:
+                if st.button("Accept suggestion", key=f"accept-{tool['name']}"):
+                    st.session_state["tool_decisions"][tool["name"]] = "accepted"
+                    st.rerun()
+            with col_d:
+                if st.button("Dismiss", key=f"dismiss-{tool['name']}"):
+                    st.session_state["tool_decisions"][tool["name"]] = "dismissed"
+                    st.rerun()
+
+# Download patch for all accepted tools
+accepted_tools = [
+    (tool, run) for tool, run in results
+    if st.session_state["tool_decisions"].get(tool["name"]) == "accepted"
+]
+if accepted_tools:
+    from datetime import datetime
+    patch = {
+        "eval_layer_version": "0.3.0",
+        "bot_id": bot_id,
+        "generated_at": datetime.utcnow().isoformat() + "Z",
+        "patches": [
+            {
+                "agent_task_name": tool["name"],
+                "original_token_count": run.baseline.cost,
+                "suggested_token_count": run.best.cost,
+                "cb_savings_pct": round(run.savings_pct, 1),
+                "fidelity_score": round(run.best.score, 3),
+                "action": "replace_agent_task_prompt",
+                "suggested_text": run.best.text,
+                "instruction": (
+                    f"In the Blockbrain UI: open bot '{bot_id}', find the agent task "
+                    f"named '{tool['name']}', replace its system prompt with the "
+                    "value in 'suggested_text'. Re-run Tool Audit after applying to "
+                    "verify fidelity is maintained."
+                ),
+            }
+            for tool, run in accepted_tools
+        ],
+    }
+    st.download_button(
+        label=f"Download patch ({len(accepted_tools)} tool(s) accepted)",
+        data=json.dumps(patch, indent=2, ensure_ascii=False),
+        file_name=f"tool_audit_patch_{bot_id[:8]}.json",
+        mime="application/json",
+        type="primary",
+    )
+```
+
+The `instruction` field makes the patch self-explaining for a non-technical recipient
+applying it manually. No separate documentation is needed to apply the patch.
+
+---
+
+### Issue 6 [MEDIUM] — Failure-reason badges: color-only differentiation fails WCAG 1.1.1
+
+**Affected file:** `llm_eval_ui/pages/6_Prompt_Optimizer.py` (Task R.8, Step 2)
+
+**Problem:**
+The plan uses emoji colored circles as the sole distinguishing signal for six failure
+categories (`🟡 🔵 🟠 🔴 🟣 ⚫`). This fails for:
+
+- Deuteranopia (~8% of males): 🔴 (timeout) and 🟠 (network) are indistinguishable.
+- Protanopia (~1% of males): 🔴 and 🟢 collapse; similar degradation for orange hues.
+- Screen readers: announce "yellow circle", "blue circle" etc. The user must maintain an
+  external mental mapping from color name to failure category.
+
+This is a WCAG 2.1 Level A failure (Success Criterion 1.1.1 Non-text Content): color
+alone is used to convey information.
+
+**Decision: add a short text label before each badge as the primary identifier. Keep the
+emoji as supplementary visual reinforcement only. Replace ⚫ with ⬛ (black square) to
+provide a shape difference within the circle/square distinction.**
+
+```python
+# In 6_Prompt_Optimizer.py, replace the badge dict with:
+FAILURE_BADGES: dict[str, tuple[str, str]] = {
+    "agent_low_quality": ("QUALITY", "🟡"),
+    "judge_unknown":     ("JUDGE?",  "🔵"),
+    "network":           ("NET",     "🟠"),
+    "timeout":           ("TIMEOUT", "🔴"),
+    "bad_spec":          ("SPEC",    "🟣"),
+    "min_info_density":  ("DENSITY", "⬛"),
+}
+
+# Add once, above the history expander (not repeated per iteration):
+st.caption(
+    "Failure codes: [QUALITY] variant score below threshold · "
+    "[JUDGE?] judge parse error · [NET] network error · "
+    "[TIMEOUT] per-task timeout · [SPEC] malformed variant output · "
+    "[DENSITY] description below minimum info density"
+)
+
+# Inside the history expander, per failure:
+for name, reason in log.failures:
+    cat_label, emoji = FAILURE_BADGES.get(
+        reason.value if hasattr(reason, "value") else str(reason),
+        ("UNKNOWN", "⚪")
+    )
+    st.write(f"{emoji} **[{cat_label}]** `{name}` — {reason.value if hasattr(reason, 'value') else reason}")
+```
+
+The text label `[CATEGORY]` is the primary identifier; the emoji is supplementary. A
+screen reader will announce "[QUALITY] strategy_name failed agent_low_quality", which is
+fully informative without the color.
+
+---
+
+### Issue 7 [MEDIUM] — Error messaging: raw traceback on demo screen is a live demo failure
+
+**Affected file:** `llm_eval_ui/pages/6_Prompt_Optimizer.py` (Task 10.3)
+
+**Problem:**
+The plan renders:
+```python
+st.error(f"Optimization failed:\n```\n{handle.error}\n```")
+```
+This dumps a raw Python traceback to the demo screen. Three specific failure modes from
+spec section 7 — broken-eval guard (EVAL_LIKELY_BROKEN), all-variants-failed, budget
+exhausted — have distinct causes and distinct remediation paths. A raw traceback tells
+the user none of this. During a live pitch where an API error occurs, this message will
+read: "Optimization failed: Traceback (most recent call last): File..." which is a
+professional failure in front of Antonius Gress and the Eberspächer team.
+
+**Decision: map error category to user-facing copy. Collapse traceback into an expander.
+Show partial result if available.**
+
+In `optimizer_background.py`, set `handle.error_category` when the exception propagates:
+```python
+def _classify_error(traceback_str: str) -> str:
+    if "EVAL_LIKELY_BROKEN" in traceback_str or "EvalLikelyBroken" in traceback_str:
+        return "broken_eval"
+    if "all_variants_failed" in traceback_str or "AllVariantsFailed" in traceback_str:
+        return "all_failed"
+    if "budget" in traceback_str.lower():
+        return "budget"
+    return "crashed"
+```
+
+In the page error block:
+```python
+elif handle.error:
+    category = handle.error_category or "crashed"
+    user_messages = {
+        "broken_eval": (
+            "The evaluation harness returned inconsistent results on the baseline prompt. "
+            "This usually means the judge bot is misconfigured or the test queries produce "
+            "ambiguous responses. Check your judge bot settings in Configuration and "
+            "verify that the test queries are specific and unambiguous."
+        ),
+        "all_failed": (
+            "Every variant in one iteration failed to produce a usable result. "
+            "Common causes: Blockbrain API rate limit, agent-task creation quota exceeded, "
+            "or a baseline prompt already at minimum compressible size. "
+            "Try: reduce Max iterations, increase CB budget, or use a longer baseline prompt."
+        ),
+        "budget": (
+            "The CB budget was exhausted before the optimizer converged. "
+            "The best result found so far is shown below. "
+            "To continue from this point: increase the CB budget and re-run."
+        ),
+        "crashed": (
+            "An unexpected error stopped the optimizer. "
+            "If a partial result exists it is shown below. "
+            "Check your Configuration settings and try again."
+        ),
+    }
+    st.error(user_messages[category])
+    with st.expander("Technical details (for debugging)"):
+        st.code(handle.error, language="python")
+    # Show partial result — budget-exhausted and all-failed runs still have Pareto points
+    if handle.result is not None:
+        st.subheader("Partial result")
+        render_pareto_scatter(handle.result)
+        with st.expander("Diff (baseline vs partial best)"):
+            render_diff(handle.result.baseline.text, handle.result.best.text)
+```
+
+---
+
+### Issue 8 [LOW] — Settings persistence: optimizer knobs should stay session-only
+
+**Affected file:** `llm_eval_ui/state.py`, `llm_eval_ui/pages/6_Prompt_Optimizer.py`,
+`llm_eval_ui/pages/7_Tool_Audit.py`
+
+**Problem:**
+The plan does not specify where optimizer knobs (threshold, max_iter, cb_budget,
+runs_per_query) persist. If the developer adds them to the existing XDG TOML
+(`UISettings`), it requires extending `UISettings`, `load_settings()`, `save_settings()`,
+and the TOML schema (approximately 40 additional lines) for values that the user adjusts
+per-run and that have sensible hardcoded defaults.
+
+**Decision: keep all optimizer knobs as session-only via `st.session_state`. Do not add
+them to TOML.** Rationale:
+
+- These are experiment-specific parameters, not connection credentials. They have no
+  sensible global default that differs from the code defaults.
+- The existing TOML sections (`[blockbrain]`, `[eval]`, `[ui]`) have no natural home for
+  optimizer knobs. A new `[optimizer]` section is technically correct but adds complexity
+  to a config file already serving multiple purposes.
+- If post-demo user feedback identifies specific knobs worth persisting (likely `cb_budget`
+  for power users), add a `[optimizer]` TOML section then. Do not pre-build it.
+
+Use Streamlit's `key=` parameter for within-session stickiness:
+
+```python
+# At the top of 6_Prompt_Optimizer.py, before rendering widgets:
+_OPT_DEFAULTS = {
+    "opt_threshold": 0.8,
+    "opt_max_iter": 5,
+    "opt_cb_budget": 50_000,
+    "opt_runs_per_query": 3,
+}
+for k, v in _OPT_DEFAULTS.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
+
+# Widgets use key= to bind to session_state automatically:
+threshold = st.slider(
+    "Quality threshold", 0.5, 1.0, step=0.05, key="opt_threshold",
+)
+max_iter = st.slider("Max iterations", 1, 10, key="opt_max_iter")
+cb_budget = st.number_input(
+    "CB budget", min_value=1_000, max_value=500_000, step=1_000, key="opt_cb_budget",
+)
+```
+
+The `key=` binding stores each widget's current value into `st.session_state[key]`
+automatically on every rerun, making values sticky within the session without explicit
+persistence code.
+
+---
+
+### Implicit Issue — st.form removal (HIGH, same severity as Issue 1)
+
+The entire Task 10.3 code sample uses `st.form("optimizer_form")`. This must be removed
+because:
+1. It prevents the refusal-query guardrail from being dynamic (Issue 1).
+2. It prevents the Stop button from rendering during a run (Issue 3).
+3. It conflicts with the established v0.2 UX pattern (UX-must-have-2, 2_Run_Eval.py).
+
+The developer must not add `st.form` to page 6 under any circumstances.
+
+---
+
+### Summary: items for the developer
+
+| # | Severity | Category | File | Action |
+|---|----------|----------|------|--------|
+| 1 | HIGH | Refusal-query UX | 6_Prompt_Optimizer.py | Remove st.form; use two textareas (happy-path + refusal); validate on-submit with session_state gate |
+| — | HIGH | st.form removal | 6_Prompt_Optimizer.py | Remove st.form wrapper; use individual widgets per UX-must-have-2 (same root cause as Issue 1) |
+| 2 | HIGH | Pareto scatter | optimizer_widgets.py | Drop size-as-variance; use discrete colorblind-safe palette; add jitter; add cluster warning; show variance as st.metric |
+| 3 | HIGH | Progress polling | 6_Prompt_Optimizer.py, optimizer_background.py | Replace Refresh button with st.status + time.sleep(3) + st.rerun(); extend RunHandle with progress_lines, current_iter, cancel_event |
+| 4 | MEDIUM | Diff view | optimizer_widgets.py | Add radio toggle between unified diff and side-by-side; default side-by-side for prompts under 2000 chars |
+| 5 | MEDIUM | Tool-Audit accept/dismiss | 7_Tool_Audit.py | Add per-tool accept/dismiss buttons with session_state; add self-documenting patch JSON with instruction field; expose st.code for clipboard copy |
+| 6 | MEDIUM | Badge accessibility | 6_Prompt_Optimizer.py | Replace emoji-only badges with text label + emoji; add legend above history section; replace ⚫ with ⬛ |
+| 7 | MEDIUM | Error messaging | 6_Prompt_Optimizer.py, optimizer_background.py | Map error_category to user-facing copy; collapse traceback into expander; render partial result on budget/all-failed stops |
+| 8 | LOW | Settings persistence | state.py, page 6, page 7 | Keep optimizer knobs session-only; use widget key= for stickiness; defer TOML extension |
+
+**Total items requiring developer action before Phase 10 code ships: 9**
+(4 HIGH including the implicit st.form item, 4 MEDIUM, 1 LOW)
+
+All 4 HIGH items must be resolved before the Mo/Di pitch. Issues 4-7 (MEDIUM) must be
+resolved before any customer-facing use; Issue 7 (error messaging) specifically must be
+done before the live demo — a raw Python traceback on screen during a pitch to Antonius
+Gress and Chris Nißle would undermine the pitch's credibility.
+
+Issue 8 (LOW) can be deferred to a post-demo cleanup sprint.
