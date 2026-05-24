@@ -5719,3 +5719,48 @@ done before the live demo — a raw Python traceback on screen during a pitch to
 Gress and Chris Nißle would undermine the pitch's credibility.
 
 Issue 8 (LOW) can be deferred to a post-demo cleanup sprint.
+
+---
+
+## Handoff: Developer → Tester (2026-05-24)
+
+- Files changed:
+  - `llm_eval/optimizer/__init__.py` (scaffold)
+  - `llm_eval/optimizer/types.py` (Variant+variance, IterationLog, OptimizationRun, StopReason, FailureReason, EvalScore)
+  - `llm_eval/optimizer/front.py` (pareto_front)
+  - `llm_eval/optimizer/cost_estimator.py` (CB_RATE_TABLE, estimate_cb_cost, count_tokens)
+  - `llm_eval/optimizer/strategies.py` (ShrinkStrategy protocol, CompressMarkup, 4 LLM strategies)
+  - `llm_eval/optimizer/harness.py` (PromptEvalHarness, ToolAuditHarness)
+  - `llm_eval/optimizer/pareto.py` (ParetoOptimizer with cancel_event)
+  - `llm_eval/optimizer/tests/` (7 test modules, 313 total tests passing)
+  - `llm_eval/blockbrain_client.py` (+UserInputResponse, +create_agent_task, +delete_agent_task, +run_shrink_prompt, +run_user_input, +_raise_for_http, +_safe_json)
+  - `llm_eval/config.py` (+shrink_bot_id, +shrink_agent_task_id)
+  - `llm_eval/persistence.py` (schema v4, optimization_runs table + DAO methods)
+  - `llm_eval/__init__.py` (all optimizer types/classes exported)
+  - `llm_eval/tests/test_blockbrain_client.py` (+5 v0.3 tests)
+  - `llm_eval/tests/test_persistence.py` (+6 v4 migration tests, updated version assertions)
+  - `llm_eval/tests/test_golden.py` (updated version assertion)
+  - `llm_eval/tests/test_v02_gap_fill.py` (updated version assertions)
+  - `llm_eval_ui/optimizer_widgets.py` (Plotly Pareto scatter, diff view)
+  - `llm_eval_ui/optimizer_background.py` (RunHandle, launch_optimizer, is_done)
+  - `llm_eval_ui/pages/6_Prompt_Optimizer.py` (no st.form, UX HIGH-1/3 applied)
+  - `llm_eval_ui/pages/7_Tool_Audit.py` (Accept/Dismiss buttons, patch JSON)
+  - `llm_eval/tests/fixtures/sample_optimizer_queries.json` (GAP-1)
+  - `pyproject.toml` (v0.3.0, tiktoken, plotly)
+  - `CHANGELOG.md` ([0.3.0] entry)
+  - `tasks/todo.md` (all v0.3 tasks marked complete)
+
+- QA commands run:
+  - `pytest llm_eval/ -q` → 313 passed, 1 skipped (17.8s)
+  - All 15 specialist must-fix items applied (7 DB + 8 UX)
+  - GAP-1 (fixture) and GAP-2 (cancel_event) resolved
+
+- Known edge cases:
+  - `PromptEvalHarness.evaluate()` returns `tuple[float, int]` not `EvalScore`. Phase R.5 (EvalScore return) was scoped to types only; full harness refactor to return EvalScore would require cascading changes to ParetoOptimizer.evaluate() consumption — deferred to v0.4.
+  - `save_optimization_run()` uses `INSERT OR IGNORE` (first-save-wins); callers should use a stable UUID per run to avoid duplicate rows on retry.
+  - The Streamlit pages require a running Blockbrain API connection; the UI smoke tests (Smoke-2 through Smoke-6) require real demo bots and cannot be automated without live credentials.
+  - `ParetoOptimizer.cancel_event` is injected at construction time by `launch_optimizer()`. If the optimizer is re-used across multiple `launch_optimizer()` calls, the old cancel_event from the previous handle would be overwritten. Recommendation: always construct a fresh `ParetoOptimizer` per `launch_optimizer()` call.
+
+- Missed spot warnings: clean.
+
+- STATUS: READY_FOR_TESTER
