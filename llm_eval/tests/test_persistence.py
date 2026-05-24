@@ -688,6 +688,32 @@ class TestSchemaV4Migration:
         dao.close()
 
 
+def _make_test_run(
+    dao: EvalDAO, run_id: str = "run-1", mode: str = "prompt"
+) -> None:
+    """SECONDARY-FIX 7: Module-level helper (was TestOptimizationRunDAO._save which
+    did not use self). Saves a canonical test OptimizationRun row for reuse across
+    TestOptimizationRunDAO tests.
+    """
+    import json
+    dao.save_optimization_run(
+        run_id=run_id,
+        mode=mode,
+        baseline_text="original prompt",
+        baseline_score=0.88,
+        baseline_cost=180,
+        best_text="shorter prompt",
+        best_score=0.84,
+        best_cost=80,
+        threshold=0.7,
+        iterations=3,
+        history_json=json.dumps([{"iter": 1}]),
+        reason_for_stop="converged",
+        config_json="{}",
+        total_cb_spent=540,
+    )
+
+
 class TestOptimizationRunDAO:
     """Tests for save_optimization_run / get_optimization_run / list_optimization_runs."""
 
@@ -696,28 +722,9 @@ class TestOptimizationRunDAO:
         import pathlib
         return EvalDAO(str(tmp_path / "fresh.db"))
 
-    def _save(self, dao: EvalDAO, run_id: str = "run-1", mode: str = "prompt") -> None:
-        import json
-        dao.save_optimization_run(
-            run_id=run_id,
-            mode=mode,
-            baseline_text="original prompt",
-            baseline_score=0.88,
-            baseline_cost=180,
-            best_text="shorter prompt",
-            best_score=0.84,
-            best_cost=80,
-            threshold=0.7,
-            iterations=3,
-            history_json=json.dumps([{"iter": 1}]),
-            reason_for_stop="converged",
-            config_json="{}",
-            total_cb_spent=540,
-        )
-
     def test_save_and_get_round_trip(self, dao: EvalDAO) -> None:
         """save + get returns the correct stored values."""
-        self._save(dao, run_id="run-1")
+        _make_test_run(dao, run_id="run-1")
         got = dao.get_optimization_run("run-1")
         assert got is not None
         assert got["best_text"] == "shorter prompt"
@@ -729,7 +736,7 @@ class TestOptimizationRunDAO:
         """DB HIGH-3: second save with same run_id is ignored (first save wins)."""
         import json
 
-        self._save(dao, run_id="run-dup")
+        _make_test_run(dao, run_id="run-dup")
         # Attempt to overwrite with different data
         dao.save_optimization_run(
             run_id="run-dup",
@@ -755,7 +762,7 @@ class TestOptimizationRunDAO:
 
     def test_list_returns_summary_only(self, dao: EvalDAO) -> None:
         """DB MEDIUM-4: list_optimization_runs does NOT include history_json or baseline_text."""
-        self._save(dao, run_id="run-list-1")
+        _make_test_run(dao, run_id="run-list-1")
         rows = dao.list_optimization_runs()
         assert len(rows) == 1
         row = rows[0]
@@ -768,8 +775,8 @@ class TestOptimizationRunDAO:
 
     def test_list_filtered_by_mode(self, dao: EvalDAO) -> None:
         """list_optimization_runs(mode=...) filters correctly."""
-        self._save(dao, run_id="run-p1", mode="prompt")
-        self._save(dao, run_id="run-t1", mode="tool_desc")
+        _make_test_run(dao, run_id="run-p1", mode="prompt")
+        _make_test_run(dao, run_id="run-t1", mode="tool_desc")
         prompts = dao.list_optimization_runs(mode="prompt")
         tools = dao.list_optimization_runs(mode="tool_desc")
         assert len(prompts) == 1 and prompts[0]["id"] == "run-p1"
