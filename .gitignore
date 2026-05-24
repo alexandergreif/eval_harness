@@ -1,0 +1,21 @@
+.env
+*.db
+evals.db*
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+dist/
+*.egg-info/
+.coverage
+
+# V0.2-SEC-10: Streamlit secrets and cache (never commit these)
+.streamlit/secrets.toml
+.streamlit/cache/
+
+# Hugging Face / PyTorch model cache subdirs that may appear in dev
+huggingface/
+.cache/
+
+# Sentence-transformers local model cache (if symlinked into repo)
+sentence_transformers/

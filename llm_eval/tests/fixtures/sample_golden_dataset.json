@@ -1,0 +1,47 @@
+[
+  {
+    "input": "What is the capital of France?",
+    "expected_output": "The capital of France is Paris.",
+    "model": "gpt-4o",
+    "metadata": {
+      "category": "geography",
+      "difficulty": "easy"
+    }
+  },
+  {
+    "input": "Explain the difference between a list and a tuple in Python.",
+    "expected_output": "In Python, a list is mutable (can be changed after creation) and is defined with square brackets [], while a tuple is immutable (cannot be changed after creation) and is defined with parentheses (). Lists are used for collections that may change; tuples for fixed data.",
+    "model": "gpt-4o",
+    "metadata": {
+      "category": "programming",
+      "difficulty": "medium"
+    }
+  },
+  {
+    "input": "What is the speed of light in a vacuum?",
+    "expected_output": "The speed of light in a vacuum is approximately 299,792,458 meters per second (about 3 × 10⁸ m/s).",
+    "model": "gpt-4o",
+    "metadata": {
+      "category": "physics",
+      "difficulty": "easy"
+    }
+  },
+  {
+    "input": "Summarize the main principles of the SOLID design pattern.",
+    "expected_output": "SOLID is an acronym for five object-oriented design principles: Single Responsibility (a class should have one reason to change), Open/Closed (open for extension, closed for modification), Liskov Substitution (subtypes must be substitutable for base types), Interface Segregation (clients should not depend on interfaces they don't use), and Dependency Inversion (depend on abstractions, not concretions).",
+    "model": "gpt-4o",
+    "metadata": {
+      "category": "software-engineering",
+      "difficulty": "hard"
+    }
+  },
+  {
+    "input": "What year was the Eiffel Tower built?",
+    "expected_output": "The Eiffel Tower was built between 1887 and 1889, completed in March 1889.",
+    "model": "gpt-4o",
+    "metadata": {
+      "category": "history",
+      "difficulty": "easy"
+    }
+  }
+]

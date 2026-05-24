@@ -1,0 +1,210 @@
+# Lessons Learned
+
+<!-- Persistent cross-session learning journal.
+     Format: ## YYYY-MM-DD — <Agent> — <Short title>
+     Body: what went wrong, what the rule is going forward.
+     NEVER delete entries — this is institutional memory. -->
+
+## 2026-05-23 — fde-documenter — LLM Evaluation Pipeline shipped
+
+**What was built:** MVP LLM-as-Judge evaluation library for Blockbrain Cortex workflows. Python-only public API (run_eval, run_eval_for_conversation, run_batch_eval). Judge-Bot integration via Blockbrain API. SQLite persistence with schema v2 (UUID-only idempotency, no multi-turn data loss). 10 specialist security hardening items applied. 130-test suite, 97% coverage. Documentation: README.md (install, config, setup, API, error handling, security, roadmap), CHANGELOG.md (Keep-a-Changelog format), inline docstrings verified.
+
+**What went well:** FDE pipeline delivered consistent quality across all phases. TDD discipline held strong after developer corrected Loop-1 issues. Bug-scanner found real regressions (FINDING-7, FINDING-8) and verified fixes rigorously. Reviewer caught contract drift (BatchEvalResult return type) and flagged it for documenter. Security hardening items (SEC-F1 through SEC-F10) integrated cleanly without architectural disruption. Tests passed first-run after fixes.
+
+**Lessons learned across the pipeline:**
+1. **UNIQUE constraint collapse:** Business-key uniqueness on composite columns (convo_id, judge_model) fails silently when any key field is always degenerate (empty string). Lesson: validate ALL key fields for actual cardinality before applying UNIQUE constraints.
+2. **Isolation level matters:** SQLite's isolation_level="" (DEFERRED transactions) with `with conn:` blocks provides real rollback semantics. isolation_level=None (autocommit) does not. Lesson: understand the transaction model before writing migration code.
+3. **Return type changes cascade:** When a function's return type changes (list[EvalResult] → BatchEvalResult), every test that consumes the result must be updated. Forgetting one test causes mysterious failures. Lesson: grep for usages before running tests after type changes.
+4. **Error context in iteration loops:** When iterating over multiple candidates (multi-fence JSON blocks) and catching exceptions, the last error's context is lost if you raise a fresh exception. Lesson: track last_error in the loop and include it as context (or use `from last_error` for chaining).
+5. **XML delimiter prompt injection defense:** Wrapping untrusted content in XML tags + anti-injection system clause is sufficient for MVP defense-in-depth. The judge LLM's instruction-following is the primary lever, not XML parsing integrity. Lesson: document that this is defense-in-depth, not a bullet-proof barrier.
+6. **Specialist injection ROI:** Database-admin and security-auditor specialists found HIGH-severity issues (REPLACE-on-UUID idempotency, HTTPS enforcement, auth redaction) that would have shipped as silent bugs. Lesson: always invoke specialists for crypto, SQL, and secret handling — the blast radius is high.
+7. **Multi-loop convergence:** Three implementation loops (Phase 1-9, Loop-1, Loop-2) required careful coordination of spec, implementation, test, review, and documentation. No single agent owned quality end-to-end — pipeline discipline prevented regressions. Lesson: FDE pipeline works; trust it, follow the handoff format, and document findings in lessons.md immediately (not post-hoc).
+8. **Documentation timing:** Documenting AFTER approval and QA ensures docs match observed reality, not aspirational spec. README.md sections (error handling, security, limitations) must explicitly address reviewer warnings (W1 SQL safety, W2 contract drift, W3 transport exception wrapping). Lesson: use reviewer warnings as the documentation outline.
+
+**Concrete reusable patterns:**
+- **XML delimiter pattern for LLM prompt injection defense:** Wrap untrusted content in `<tag>untrusted</tag>`, add system clause warning the LLM to ignore instructions within tags, document in README that this is defense-in-depth (not parser-safe).
+- **Schema version table pattern for DIY migrations:** CREATE TABLE schema_version (version INTEGER PRIMARY KEY); read version on DAO init; apply migrations in order; increment version. Safe for greenfield projects with no migrations system yet.
+- **chmod 0o600 on local SQLite files:** Protect PII (prompts + outputs) from other users on the system. Apply after DB creation. Skip for :memory: or read-only mounts (catch OSError: pass).
+- **Error isolation in batch loops:** Wrap each iteration in try/except LLMEvalError, log + record failures, continue. Non-LLMEvalError exceptions propagate. Return BatchEvalResult(results, failures) so caller sees partial success.
+- **Hardcoded clause safety comment:** If f-string SQL uses dynamic clause assembly (e.g., f"WHERE {' AND '.join(clauses)}"), add explicit comment that clauses must only contain hardcoded strings. Future maintainers may add user input without realizing the pattern assumes no injection risk.
+
+**Next agent (if any):**
+- Deferred FINDING-8 (error context preservation in multi-fence parse) is a LOW-priority diagnostic quality improvement. Suggested fix documented in reviewer handoff.
+- Golden mode implementation pending similarity-strategy decision (cosine, semantic search, pinecone, etc.). Future phases should resolve this and implement EvalMode.GOLDEN path.
+- CLI / REST wrappers are out-of-scope for MVP. Consider after Golden mode and if operational demand justifies.
+
+## 2026-05-23 — fde-developer — SQLite INSERT OR REPLACE requires UNIQUE constraint to trigger on business key
+
+**Pattern:** When a contract says "idempotent on (convo_id, judge_model)", using `INSERT OR REPLACE` on the UUID primary key does NOT achieve that. REPLACE only fires when the UNIQUE constraint on the business key is violated. You must add `UNIQUE (convo_id, judge_model)` to the DDL, then `INSERT OR REPLACE` will correctly replace the older row.
+**Rule:** Always add a `UNIQUE` constraint on the business key whenever INSERT OR REPLACE is intended for business-key idempotency — never assume PRIMARY KEY alone is sufficient.
+
+## 2026-05-23 — fde-developer — ISO-8601 timestamp consistency in SQLite
+
+**Pattern:** Mixing `datetime.utcnow().isoformat()` (produces `+00:00` suffix) and `datetime.now(timezone.utc).strftime(...)` (no suffix) in the same TEXT column breaks lexicographic ordering silently in SQLite.
+**Rule:** Pick ONE format and enforce it everywhere. Chosen format: `datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')` — Z suffix, no `+00:00`. Add a CHECK constraint to catch format drift at the DB layer.
+
+## 2026-05-23 — fde-developer — SEC-F1: API key redaction pattern
+
+**Pattern:** When an HTTP client stores `response_body` in exception objects, the API key may appear there if the server echoes it back in error responses (e.g. 401 diagnostics).
+**Rule:** Always pass response bodies through a `_redact(text)` helper before storing in exceptions. Store the API key as `_api_key` and override `__repr__` to return `[REDACTED]` for that field.
+
+## 2026-05-23 — fde-developer — Ephemeral resource cleanup must be in finally:
+
+**Pattern:** If cleanup (delete conversation, close file handle) is in the normal execution path and an exception occurs before it, the cleanup is skipped — leaking resources or customer data.
+**Rule:** Always wrap resource cleanup in `try: ... finally: cleanup()` — never rely on post-return cleanup calls. For best-effort cleanup that should not mask the original error, wrap the cleanup itself in a nested try/except.
+
+## 2026-05-23 — fde-tester — str.index() is not safe for prompt-structure ordering tests when the system prompt itself contains the tags
+
+**Pattern:** When the JUDGE_SYSTEM_PROMPT contains `<llm_output>` in the anti-injection clause text, calling `str.index("<llm_output>")` finds the first occurrence in the clause (not in the structured content section). Tests that use `index()` comparisons to verify prompt structure ordering will fail with misleading assertion errors.
+**Rule:** For prompt-structure tests where the template itself references XML tags in the preamble, assert on the complete verbatim block (e.g. `f"<llm_output>\n{content}\n</llm_output>"`) rather than comparing `index()` positions of the opening tag alone.
+
+## 2026-05-23 — fde-developer (Loop-1) — UNIQUE constraint on business key is unsafe when a key field is always empty
+
+**Pattern:** Adding `UNIQUE(convo_id, judge_model)` for business-key idempotency silently destroys data when `judge_model` is always `""`. Every subsequent `INSERT OR REPLACE` for the same `convo_id` fires the UNIQUE constraint on `(convo_id, "")` and deletes the previous row — leaving only the last evaluation in a multi-turn conversation.
+**Rule:** Before adding a UNIQUE constraint on a composite business key, verify that ALL columns in the constraint can actually distinguish rows. If any column has a degenerate value in practice (e.g. always empty), the constraint collapses to a narrower key and causes silent data loss. UUID primary key identity is the safe fallback when business-key values are unreliable.
+
+## 2026-05-23 — fde-developer (Loop-1) — isolation_level=None is autocommit, not "explicit transactions"
+
+**Pattern:** `sqlite3.connect(isolation_level=None)` activates autocommit mode in Python's sqlite3. The `with conn:` context manager does NOT provide rollback semantics in autocommit mode — each statement commits immediately, so partial migration failure leaves an inconsistent schema permanently.
+**Rule:** Use `isolation_level=""` (Python default DEFERRED) to get real `with conn:` transaction semantics. Only use `isolation_level=None` when you explicitly want per-statement autocommit and don't use `with conn:` blocks.
+
+## 2026-05-23 — fde-developer (Loop-1) — Public return type changes require cascading test updates
+
+**Pattern:** When a runner function changes its return type (e.g. `list[EvalResult]` → `BatchEvalResult`), every test that asserts `len(results)`, `results == []`, or indexes into the result must be updated. Forgetting to update one test file causes failures that look like regressions but are actually stale test expectations.
+**Rule:** When changing a function's return type, grep for all usages in the test suite before running — update them all as a single atomic change before running tests.
+
+## 2026-05-23 — fde-tester — Greenfield Write rule: read __init__.py before writing
+
+**Pattern:** Even for an empty `__init__.py` (touched via `touch`), the Write tool requires a prior Read if the file exists — otherwise it raises "File has not been read yet".
+**Rule:** Before writing any file with Write tool, check if it exists. If it does, Read it first even if it's empty.
+
+## 2026-05-23 — fde-planner V0.2 — sentence-transformers as required dep, not optional
+
+**Pattern:** When a core library feature (golden mode) depends on sentence-transformers, making it an optional dependency creates a runtime ImportError for `run_eval(mode=GOLDEN)` callers who installed without the extra. This violates the principle that core API functions should not fail with ImportError.
+**Rule:** If a dependency is needed by ANY code path reachable from the public API (not just the UI), it must be a required dependency, not optional. Optional extras are only for truly separate layers (UI, CLI, etc.) that are NOT called from the core library.
+
+## 2026-05-23 — fde-planner V0.2 — Blockbrain API has no list-bots endpoint
+
+**Pattern:** Assumed a `GET /cortex/bots` endpoint existed for UI dropdown population. Investigation of 3 API doc files confirmed: only `POST /cortex/bot` (create) and `GET /cortex/active-bot/{bot_id}` (get-by-ID) exist. Agent tasks are nested within the bot detail response, not available as a standalone list.
+**Rule:** Always verify API endpoints exist by reading the actual docs before designing UI features that depend on them. "Read Before Decide" applies to external APIs too.
+
+## 2026-05-23 — fde-planner V0.2 — SQLite ALTER TABLE ADD COLUMN with REFERENCES does not validate existing data
+
+**Pattern:** SQLite's `ALTER TABLE ADD COLUMN ... REFERENCES` adds the FK declaration but does NOT retroactively validate existing rows. FK enforcement only applies to new INSERT/UPDATE when PRAGMA foreign_keys=ON. Existing NULL values in the new column are always valid for a nullable FK.
+**Rule:** When adding an FK column to an existing table via ALTER TABLE in SQLite, no data migration is needed if the column is nullable and defaults to NULL. But document that the FK is only enforced going forward.
+
+## 2026-05-23 — fde-tester (Loop-1) — Verification tests must directly exercise the changed exception type
+
+**Pattern:** When a bug fix changes an exception type (e.g. ValueError → ConfigurationError), the developer's checklist may show "fix applied" but no test explicitly constructs the failure path and asserts the new exception type. The old tests that rely on the happy path passing don't catch this regression.
+**Rule:** For every exception-type change fix: add a test that (a) constructs the exact failure condition, (b) asserts the new exception type with `pytest.raises(NewType)`, and (c) optionally asserts `issubclass(NewType, LibraryBaseError)` to lock in the hierarchy contract.
+
+## 2026-05-23 — fde-tester (Loop-1) — isolation_level fix needs a rollback semantics test, not just an attribute check
+
+**Pattern:** Asserting `conn.isolation_level == ""` verifies the fix was applied but does not prove that `with conn:` actually rolls back on failure. An adversary could set the attribute correctly while still using autocommit semantics elsewhere.
+**Rule:** For any isolation_level fix: add BOTH (a) an attribute assertion test AND (b) a behavioral rollback test that injects a failure mid-block and verifies no partial state was committed.
+
+## 2026-05-23 — fde-tester (Loop-1) — NULL-guard fixes in row-to-dataclass converters need a raw-SQL insertion test
+
+**Pattern:** When a fix adds a null guard to prevent ValueError on NULL column values, the normal save() path always stores NULL consistently for all related columns — making the bug unreachable via the public API. The test must bypass save() with a raw SQL INSERT to create the inconsistent state.
+**Rule:** For NULL-guard fixes in DAO row converters: use dao.connection.execute(INSERT ...) followed by dao.connection.commit() to create the inconsistent state directly, then call the read method and assert the expected behavior (None dimensions / LLMEvalError).
+
+## 2026-05-23 — fde-developer V0.2 — SQLite DDL inside with conn: silently breaks DML rollback
+
+**What happened:** The v2→v3 migration ran `CREATE TABLE golden_datasets` (DDL), then tried to `INSERT OR REPLACE INTO schema_version` (DML) inside a single `with self.connection:` block. After the migration, `schema_version` still showed version=2, not version=3. Root cause: DDL statements (`CREATE TABLE`, `ALTER TABLE`, `CREATE INDEX`) in SQLite cause an **implicit commit**. Python's `with conn:` context manager operates by emitting BEGIN before the block and COMMIT/ROLLBACK after. When the DDL fires its implicit commit mid-block, the context manager's state desynchronizes — subsequent DML may or may not be committed depending on SQLite's internal state at exit.
+
+**Rule:** Never mix DDL and DML inside a single `with conn:` block in a SQLite migration. Instead:
+1. Run each DDL statement bare (it auto-commits).
+2. Call `self.connection.commit()` explicitly after each logical DML step.
+3. Never rely on `with conn:` for rollback atomicity across DDL+DML boundaries.
+4. If you need rollback semantics over DML-only steps (e.g. updating `schema_version` and a metadata table), those can still use explicit `BEGIN` / `COMMIT` / `ROLLBACK` or separate `with conn:` blocks that contain no DDL.
+
+**Corollary:** `isolation_level=""` (Python's default DEFERRED transactions) gives real `with conn:` semantics, but only for DML. DDL bypasses it regardless of isolation level setting.
+
+## 2026-05-23 — fde-developer V0.2 — sqlite3.Row IndexError for missing columns needs _safe_col() helper
+
+**What happened:** `_row_to_result()` accessed `row["accuracy"]` directly. In the v3 migration test, a minimal v2-schema fixture was used (created via raw SQL insert without the `golden_dataset_id` column). `sqlite3.Row.__getitem__` raises `IndexError` (not `KeyError`) when a column name is not present in the row. This caused a confusing test failure unrelated to the actual logic under test.
+
+**Rule:** Any DAO method that reads a column which may not exist in older schema versions (e.g. added by a migration) MUST use a `_safe_col(row, key, default=None)` helper that catches `IndexError` and returns the default. Never use `row["col"]` directly for columns that were added by migrations — always use the safe accessor.
+
+## 2026-05-23 — fde-reviewer — requests.Timeout is NOT caught by except LLMEvalError
+
+**Pattern:** When a library wraps all its own errors in a custom hierarchy (e.g. `LLMEvalError`) but does not wrap third-party transport exceptions (`requests.Timeout`, `requests.ConnectionError`), callers using `except LLMEvalError` will silently miss timeout and connection errors. This creates a hidden contract gap: the documented catch-all does not actually catch all failure modes.
+**Rule:** When designing a library error hierarchy, explicitly decide and document whether transport-layer exceptions are wrapped or propagated raw. If propagated raw, document that callers must catch both `LLMEvalError` and `requests.RequestException` (or similar). If wrapped, add a try/except in the HTTP client that converts transport exceptions to `BlockbrainAPIError` or a dedicated `TransportError(LLMEvalError)` subclass.
+
+## 2026-05-23 — fde-tester V0.2 — xfail with unconditional pytest.xfail() before the assertion hides test design flaws
+
+**What happened:** test_1mb_cap_raises_value_error built a 1MB+ payload using a 1MB+ `input` field, then called `pytest.xfail()` unconditionally before calling `parse_golden_upload()`. The xfail reason ("1MB cap not implemented") was correct, but the test body was also incorrectly designed — the per-field cap (50k chars) would have caught the oversized field first, not the file-size cap. So even after implementing _MAX_FILE_BYTES, the test would still not test the right code path.
+
+**Rule:** When writing a Red-phase xfail test for a missing feature, verify that the payload used in the test exclusively triggers the missing code path and does NOT hit a different check first. For a file-size cap test: use many small valid cases whose combined JSON size exceeds the limit, not one giant field that triggers per-field limits.
+
+## 2026-05-23 — fde-tester V0.2 — Static assertion test class names must match the spec ID they cover
+
+**Pattern:** TestUXMustHave11StateInitInEveryPage was named after "UX-must-have-11" but tested "every page has setup_guard" behavior, which belongs to UX-must-have-3. The actual UX-must-have-11 (Charts time-window radio) had no test.
+
+**Rule:** When naming a test class after a spec ID (e.g. TestUXMustHaveN), immediately verify the class body tests the behavior described by that spec ID — not a related but different requirement. Mislabeled tests create a false sense of coverage completeness.
+
+## 2026-05-23 — fde-bug-scanner V0.2 — Shared DDL index list used in multiple migration paths with different column availability
+
+**Pattern:** `_DDL_INDEXES` was a single list used by both the legacy v0→v2 upgrade path AND the fresh-install path. When a v3 index referencing a new column (golden_dataset_id) was added to that shared list, it was inadvertently executed in the legacy path where the column did not yet exist — crashing the DAO constructor for v0-era databases with `OperationalError: no such column`.
+
+**Rule:** When a migration adds indexes referencing new columns, never add those indexes to a shared list used by earlier migration paths. Either split the index list by migration version, or execute version-specific indexes only within their corresponding migration block.
+
+## 2026-05-23 — fde-bug-scanner V0.2 — Contract says "lazy construct, reuse" but implementation creates per-call
+
+**Pattern:** The V0.2 contract (section 1.4) specified that `BlockbrainClient` is constructed once in `GoldenRunner.__init__` and reused across all `_llm_judge_fallback` calls. The implementation instead created a new client inside `_llm_judge_fallback` on every call. No test exercised the multi-case fallback path to catch the N-connection behavior.
+
+**Rule:** When a contract explicitly states "constructed once ... reused for all calls", the implementation must store the resource at `__init__` time. Verify with a sibling-pattern check: if `__init__` stores `self._model` (the embedding model), it should also store `self._client` (the BlockbrainClient) for the same reason — lazy-but-reused vs. per-call.
+
+## 2026-05-23 — fde-bug-scanner V0.2 — FK linkage field silently never populated when no pass-through path exists
+
+**Pattern:** `EvalResult.golden_dataset_id` was specified as "set by caller/runner if dataset is persisted". Neither `EvalInput` nor `GoldenRunner.run()` carried the dataset ID, so `runner.py` had no ID to set. The field was always saved as NULL with no error, no warning, and no test that asserted `golden_dataset_id IS NOT NULL` for golden-mode results.
+
+**Rule:** When a contract says "set by caller/runner", verify BEFORE implementation that the information actually flows through the call chain (EvalInput → GoldenRunner → EvalResult → runner.py). If the data is not available at any link in the chain, the feature is silently broken. Add a contract test that asserts the FK field is non-None after a golden-mode eval using a saved dataset.
+
+## 2026-05-23 — fde-developer V0.2 Loop-1 — Shared DDL index list + multiple migration paths = OperationalError on legacy DB
+
+**What happened:** `_DDL_INDEXES` was a single list reused by both the legacy v0→v2 path and the fresh-install path. When a v3 index referencing `golden_dataset_id` was added to that list, it ran in the legacy path before the `ALTER TABLE ADD COLUMN` was executed — crashing with `OperationalError: no such column: golden_dataset_id` on any v0-era database.
+
+**Rule:** When a migration introduces indexes that reference columns added in the same migration version, never add those indexes to a shared list used by earlier migration paths. Split the list by version: `_DDL_INDEXES_BASE` for columns that already exist, `_DDL_INDEXES_V3` (or N) for columns added in that version. Each migration path iterates only the indexes appropriate for the schema state at that point.
+
+## 2026-05-23 — fde-developer V0.2 Loop-1 — @st.cache_resource defined inside conditional blocks creates per-page cache silos
+
+**What happened:** `@st.cache_resource def get_dao(...)` was defined inside `if`-blocks in multiple page files. Each page created its own independent cache entry even with the same `db_path`. When `db_path` changed in Settings, only pages that explicitly called `get_dao.clear()` got fresh DAOs; others continued using stale connections.
+
+**Rule:** Streamlit's `@st.cache_resource` is process-global and keyed on the decorated function's identity + arguments. Define `get_dao` once in a shared module (`dao_cache.py`) so all pages share the same cache entry. Call `get_dao.clear()` in the Settings save handler whenever `db_path` might change.
+
+## 2026-05-23 — fde-developer V0.2 Loop-1 — xfail test payload must exclusively trigger the target code path
+
+**What happened:** `test_1mb_cap_raises_value_error` built a payload with a single 1MB+ field. The per-field cap (50k chars) fired first, making the test misleading even after `_MAX_FILE_BYTES` was added — the xfail would have continued to fail for the wrong reason.
+
+**Rule:** For any file-size-cap test: use many small valid cases whose combined JSON size exceeds the byte limit, where each individual field is well under the per-field limit. This ensures the file-size check fires first and is the only thing being tested. Verify the payload's total byte count programmatically before asserting.
+
+## 2026-05-23 — fde-tester V0.2 Loop-1 — FK constraints must be satisfied before saving a referencing row in DAO tests
+
+**What happened:** F3 DAO round-trip test initially used `golden_dataset_id="abc-123"` (a literal string) as the FK reference. SQLite raised `IntegrityError: FOREIGN KEY constraint failed` because no row with `id="abc-123"` existed in `golden_datasets`. This was a correct Red phase failure.
+
+**Rule:** When writing a DAO test that saves a row with a foreign-key column, first create the referenced parent row via the proper DAO method (e.g. `dao.save_golden_dataset(...)`). Use the returned `dataset_id` (the actual UUID assigned by the DAO) as the FK value. Never use a literal string as an FK value unless the test creates a parent row with that exact ID first (or disables FK enforcement with `PRAGMA foreign_keys=OFF`).
+
+## 2026-05-23 — fde-bug-scanner V0.2 Loop-1 — csv.Error leaks through ValueError-documented API boundary
+
+**Pattern:** `_parse_csv` sets `csv.field_size_limit(100_000)` as a hard cap for the csv module and separately enforces a 50k-char Python-level check per field. When a CSV field is between 50,001 and 100,000 chars (edge case: above Python check but csv module hasn't hit it), the Python check fires first — fine. But if a field exceeds 100,000 chars AND the file is under 1MB (e.g., a single-row CSV with a 101k-char field is only ~100KB), the csv module raises `csv.Error` before the Python check gets a chance to run. `csv.Error` is NOT a subclass of `ValueError`. The function's documented API says "Raises: ValueError" — but `csv.Error` escapes unhandled.
+
+**Rule:** Any file parser that uses the `csv` module MUST catch `csv.Error` inside the parsing block and convert it to the documented exception type (e.g. `except csv.Error as e: raise ValueError(f"CSV parse error: {e}") from e`). Never allow csv module-internal exceptions to cross a documented public API boundary. The csv module's field_size_limit guard and the Python-level length check are complementary but NOT equivalent: the csv module fires on raw field read, the Python check fires on the extracted string — and if the csv module fires first with no catcher, the wrong exception type escapes.
+
+## 2026-05-23 — fde-bug-scanner V0.2 Loop-2 — csv.Error guard must cover ALL csv access points, not just the iteration loop
+
+**Pattern:** V0.2-F6 wrapped the `for row in reader` loop in `try/except csv.Error`. This covered data-row parsing but missed the header read: `DictReader.fieldnames` is a lazy property that reads the first row from the underlying csv reader when first accessed. If the header row contains a field exceeding `csv.field_size_limit`, `csv.Error` is raised at `reader.fieldnames` — which was OUTSIDE the inner `try/except csv.Error` block. The outer `try/finally` block restores the field size limit but does not catch the exception, so `csv.Error` escapes the function boundary. Reproduced: a CSV with a 100,001-char column name (total ~100KB, under 1MB) reaches the caller as `csv.Error` instead of `ValueError`.
+
+**Rule:** When adding `csv.Error` guards to a csv-parsing function, enumerate ALL points where the csv module is called or lazy-evaluated: (1) reader object creation, (2) `.fieldnames` access (DictReader), (3) the iteration loop. Each must be protected. The safest pattern is a single outer `try/except csv.Error` that wraps all csv operations, converting all of them to the documented exception type at the boundary.
+
+## 2026-05-23 — fde-reviewer V0.2 — Orchestrator direct-apply is acceptable when strictly scoped to scanner-suggested fix
+
+**Pattern:** When the pipeline's max-loop counter is exhausted but the remaining finding is a trivial follow-on to a previously-fixed pattern (same function, same exception type, different code site), the orchestrator can apply the fix directly rather than looping or halting. The V0.2-F7 fix was a single `except csv.Error` wrap at the outer scope of `_parse_csv` — the scanner provided the exact code, no design judgement was added, and a non-vacuous test was included. The reviewer audited this and approved it.
+
+**Rule:** Orchestrator direct-applies are acceptable ONLY when: (1) the scanner provided the exact fix verbatim, (2) no design judgement was added by the orchestrator, (3) the fix scope is smaller than any earlier loop's developer assignment, (4) a test was added and is non-vacuous, and (5) the audit trail is preserved in tasks/notes.md for reviewer visibility. Any fix requiring design choices, multi-file changes, or architectural decisions must go through the standard developer loop.
+
+## 2026-05-23 — fde-reviewer V0.2 — Stale docstrings after behavioral changes must be caught
+
+**Pattern:** `runner.py:run_eval()` docstring (lines 70-96) still says "If mode == 'golden': raise GoldenModeNotImplementedError" and lists `GoldenModeNotImplementedError` in the Raises section. The actual implementation routes to `GoldenRunner` (correct behavior since V0.2). Similarly, `golden.py:157` has a comment "Caller sets this after dataset persistence" but the runner now sets `golden_dataset_id` BEFORE persistence (V0.2-F3 fix).
+
+**Rule:** When a behavioral change is made (e.g., a NotImplementedError stub is replaced with real implementation, or data flow changes), the developer MUST update all docstrings and inline comments in the same changeset. Stale docstrings create false expectations for future maintainers and can mislead callers about exception types.
