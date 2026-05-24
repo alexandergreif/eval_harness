@@ -714,3 +714,118 @@ class TestOptimizationRunDAO:
         got = dao.get_optimization_run("run-ts")
         assert got is not None
         assert got["created_at"] == custom_ts
+
+
+# ---------------------------------------------------------------------------
+# GAP-FIX 3 — DB CHECK-constraint behavioral tests
+# ---------------------------------------------------------------------------
+
+
+class TestCheckConstraintsBehavioral:
+    """GAP-FIX 3: CHECK constraints must reject invalid values with IntegrityError.
+
+    The constraints are in the DDL but previously had no test that attempted
+    an invalid INSERT and asserted sqlite3.IntegrityError. This class provides
+    that behavioral coverage.
+    """
+
+    @pytest.fixture()
+    def dao(self, tmp_path) -> EvalDAO:
+        return EvalDAO(str(tmp_path / "check_constraints.db"))
+
+    def _base_insert_kwargs(self) -> dict:
+        """Return a valid set of keyword args for save_optimization_run."""
+        import json
+        return dict(
+            mode="prompt",
+            baseline_text="original",
+            baseline_score=0.9,
+            baseline_cost=200,
+            best_text="shorter",
+            best_score=0.85,
+            best_cost=100,
+            threshold=0.7,
+            iterations=2,
+            history_json=json.dumps([]),
+            reason_for_stop="converged",
+            config_json="{}",
+            total_cb_spent=400,
+        )
+
+    def test_optimization_runs_mode_check_rejects_invalid(self, dao: EvalDAO) -> None:
+        """GAP-FIX 3a: CHECK(mode IN ('prompt','tool_desc')) rejects 'invalid_mode' with IntegrityError.
+
+        Note: save_optimization_run() uses INSERT OR IGNORE which silences CHECK violations.
+        The test therefore inserts via raw SQL (plain INSERT, no conflict resolution).
+        """
+        import sqlite3
+
+        with pytest.raises(sqlite3.IntegrityError) as exc_info:
+            dao.connection.execute(
+                """
+                INSERT INTO optimization_runs
+                    (id, created_at, mode,
+                     baseline_text, baseline_score, baseline_cost,
+                     best_text, best_score, best_cost,
+                     threshold, iterations,
+                     history_json, reason_for_stop, config_json, total_cb_spent)
+                VALUES
+                    (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "chk-mode-raw",
+                    "2026-05-24T10:00:00.000000Z",
+                    "invalid_mode",          # violates CHECK(mode IN ...)
+                    "orig", 0.9, 100,
+                    "best", 0.85, 80,
+                    0.7, 1, "[]", "converged", "{}", 200,
+                ),
+            )
+            dao.connection.commit()
+
+        # The error message must mention the CHECK constraint.
+        error_msg = str(exc_info.value).upper()
+        assert "CHECK" in error_msg or "CONSTRAINT" in error_msg, (
+            f"Expected CHECK constraint error, got: {exc_info.value}"
+        )
+
+    def test_optimization_runs_created_at_check_rejects_malformed(self, dao: EvalDAO) -> None:
+        """GAP-FIX 3b: CHECK(created_at GLOB '????-??-??T*') rejects 'not-a-timestamp' with IntegrityError."""
+        import sqlite3
+
+        # Bypass save_optimization_run (which auto-generates created_at) and
+        # use raw SQL to inject an invalid created_at value directly.
+        with pytest.raises(sqlite3.IntegrityError) as exc_info:
+            dao.connection.execute(
+                """
+                INSERT INTO optimization_runs
+                    (id, created_at, mode, baseline_text, baseline_score, baseline_cost,
+                     best_text, best_score, best_cost, threshold, iterations,
+                     history_json, reason_for_stop, config_json, total_cb_spent)
+                VALUES
+                    (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "chk-ts",
+                    "not-a-timestamp",   # invalid created_at
+                    "prompt",
+                    "orig",
+                    0.9,
+                    100,
+                    "best",
+                    0.85,
+                    80,
+                    0.7,
+                    1,
+                    "[]",
+                    "converged",
+                    "{}",
+                    200,
+                ),
+            )
+            dao.connection.commit()
+
+        error_msg = str(exc_info.value).upper()
+        assert "CHECK" in error_msg or "CONSTRAINT" in error_msg, (
+            f"Expected CHECK constraint error, got: {exc_info.value}"
+        )
