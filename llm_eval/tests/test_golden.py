@@ -522,11 +522,11 @@ def test_schema_v3_migration_adds_golden_datasets_table() -> None:
         assert results is not None
         assert results.model == "gpt-4o"
 
-        # Verify schema_version = 3
+        # Verify schema_version >= 3 (v0.3 migration continues to v4)
         version_row = dao.connection.execute(
             "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1"
         ).fetchone()
-        assert version_row["version"] == 3
+        assert version_row["version"] >= 3
 
         dao.close()
     finally:

@@ -41,7 +41,7 @@ from llm_eval.types import EvalDimensions, EvalInput, EvalMode, EvalResult, Gold
 # Schema DDL
 # ---------------------------------------------------------------------------
 
-_SCHEMA_CURRENT_VERSION = 3
+_SCHEMA_CURRENT_VERSION = 4
 
 # DBv2-F3: Fresh-install DDL includes golden_dataset_id directly so fresh installs
 # and the constant don't drift. This is the canonical column definition.
@@ -105,6 +105,37 @@ _DDL_INDEXES_BASE = [
 # DBv2-F7: index on golden_dataset_id — only applicable once that column exists (v3+)
 _DDL_INDEXES_V3 = [
     "CREATE INDEX IF NOT EXISTS idx_eval_results_golden_dataset_id ON eval_results(golden_dataset_id);",
+]
+
+# v0.3 — optimization_runs table (schema v4)
+# DB HIGH-2: CHECK constraints on created_at (ISO-8601 format) and mode.
+_DDL_OPTIMIZATION_RUNS = """
+CREATE TABLE IF NOT EXISTS optimization_runs (
+    id              TEXT    PRIMARY KEY,
+    created_at      TEXT    NOT NULL
+                            CHECK(created_at GLOB '????-??-??T??:??:??*'),
+    mode            TEXT    NOT NULL
+                            CHECK(mode IN ('prompt', 'tool_desc')),
+    baseline_text   TEXT    NOT NULL,
+    baseline_score  REAL    NOT NULL,
+    baseline_cost   INTEGER NOT NULL,
+    best_text       TEXT    NOT NULL,
+    best_score      REAL    NOT NULL,
+    best_cost       INTEGER NOT NULL,
+    threshold       REAL    NOT NULL,
+    iterations      INTEGER NOT NULL,
+    history_json    TEXT    NOT NULL,
+    reason_for_stop TEXT    NOT NULL,
+    config_json     TEXT    NOT NULL,
+    total_cb_spent  INTEGER NOT NULL
+);
+"""
+
+# DB MEDIUM-5: composite index replaces low-cardinality mode-only index.
+# This supports both "list by mode" and "sort by date" in a single scan.
+_DDL_INDEXES_V4 = [
+    "CREATE INDEX IF NOT EXISTS idx_opt_runs_mode_created_at "
+    "ON optimization_runs(mode, created_at DESC);",
 ]
 
 
@@ -213,8 +244,10 @@ class EvalDAO:
             # DBv2-F3: create golden_datasets FIRST so the FK in _DDL_EVAL_RESULTS resolves
             self.connection.execute(_DDL_GOLDEN_DATASETS)
             self.connection.execute(_DDL_EVAL_RESULTS)
-            # V0.2-F2: Fresh install gets BASE + V3 indexes (golden_dataset_id column exists)
-            for idx_ddl in _DDL_INDEXES_BASE + _DDL_INDEXES_V3:
+            # v0.3: create optimization_runs table for fresh installs
+            self.connection.execute(_DDL_OPTIMIZATION_RUNS)
+            # V0.2-F2: Fresh install gets BASE + V3 + V4 indexes
+            for idx_ddl in _DDL_INDEXES_BASE + _DDL_INDEXES_V3 + _DDL_INDEXES_V4:
                 self.connection.execute(idx_ddl)
             self.connection.execute(
                 "INSERT OR REPLACE INTO schema_version (version) VALUES (?)",
@@ -273,6 +306,31 @@ class EvalDAO:
                 (3,),
             )
             self.connection.commit()
+            current_version = 3
+
+        if current_version == 3:
+            # --- v3→v4 UPGRADE PATH ---
+            # DB HIGH-1: IMPORTANT — do NOT wrap the schema_version INSERT in
+            # ``with self.connection:``. DDL statements (CREATE TABLE, CREATE INDEX)
+            # cause an implicit SQLite commit which de-syncs the ``with conn:``
+            # context manager. Always commit DML explicitly after DDL.
+
+            # Create optimization_runs table (DDL — implicitly committed by SQLite)
+            self.connection.execute(_DDL_OPTIMIZATION_RUNS)
+
+            # Create v4-specific indexes (DDL — implicitly committed by SQLite)
+            for ddl in _DDL_INDEXES_V4:
+                self.connection.execute(ddl)
+
+            # Update schema_version (DML — commit explicitly; NOT inside with conn:)
+            self.connection.execute(
+                "INSERT OR REPLACE INTO schema_version (version) VALUES (?)",
+                (4,),
+            )
+            self.connection.commit()
+
+        # v4 fresh-install path is handled by the fresh-install block above
+        # (it uses _SCHEMA_CURRENT_VERSION=4, so fresh installs jump directly to v4)
 
     # ---------------------------------------------------------------------------
     # Write — EvalResult
@@ -562,6 +620,141 @@ class EvalDAO:
                 "DELETE FROM golden_datasets WHERE id = ?", (dataset_id,)
             )
         return cursor.rowcount > 0
+
+    # ---------------------------------------------------------------------------
+    # v0.3 — optimization_runs DAO methods
+    # ---------------------------------------------------------------------------
+
+    def save_optimization_run(
+        self,
+        *,
+        run_id: str,
+        mode: str,
+        baseline_text: str,
+        baseline_score: float,
+        baseline_cost: int,
+        best_text: str,
+        best_score: float,
+        best_cost: int,
+        threshold: float,
+        iterations: int,
+        history_json: str,
+        reason_for_stop: str,
+        config_json: str,
+        total_cb_spent: int,
+        created_at: str | None = None,
+    ) -> None:
+        """Persist an OptimizationRun result.
+
+        DB HIGH-3: Uses INSERT OR IGNORE — first save wins. Subsequent calls
+        with the same run_id are silently ignored, preserving the original
+        created_at and preventing drift if the caller retries on transient errors.
+
+        DB MEDIUM-7: Optional created_at parameter allows callers to supply
+        a deterministic timestamp (useful for tests and replay scenarios).
+        If omitted, the current UTC time is used.
+
+        Args:
+            run_id: Unique identifier for this run.
+            mode: 'prompt' or 'tool_desc'.
+            baseline_text: The original (un-optimized) text.
+            baseline_score: Quality score of the baseline (0.0–1.0).
+            baseline_cost: CB cost of the baseline.
+            best_text: The optimized text chosen as best.
+            best_score: Quality score of best.
+            best_cost: CB cost of best.
+            threshold: Quality threshold used during optimization.
+            iterations: Number of iterations completed.
+            history_json: JSON-serialized list[IterationLog].
+            reason_for_stop: StopReason value string.
+            config_json: JSON-serialized optimizer config snapshot.
+            total_cb_spent: Total CB consumed by this run.
+            created_at: Optional ISO-8601 UTC timestamp; defaults to now.
+        """
+        ts = created_at or _utc_now_iso()
+        # DB HIGH-1: DO NOT wrap these statements in ``with self.connection:``.
+        # This DML follows DDL in the migration path. Using ``with conn:`` after DDL
+        # desynchronizes the context manager's BEGIN/COMMIT state in SQLite.
+        # Use explicit execute + commit instead.
+        self.connection.execute(
+            """
+            INSERT OR IGNORE INTO optimization_runs
+                (id, created_at, mode,
+                 baseline_text, baseline_score, baseline_cost,
+                 best_text, best_score, best_cost,
+                 threshold, iterations,
+                 history_json, reason_for_stop, config_json, total_cb_spent)
+            VALUES
+                (?, ?, ?,
+                 ?, ?, ?,
+                 ?, ?, ?,
+                 ?, ?,
+                 ?, ?, ?, ?)
+            """,
+            (
+                run_id, ts, mode,
+                baseline_text, baseline_score, baseline_cost,
+                best_text, best_score, best_cost,
+                threshold, iterations,
+                history_json, reason_for_stop, config_json, total_cb_spent,
+            ),
+        )
+        self.connection.commit()
+
+    def get_optimization_run(self, run_id: str) -> dict | None:
+        """Fetch a single optimization run by ID, including full history.
+
+        Returns:
+            dict with all columns, or None if not found.
+        """
+        row = self.connection.execute(
+            "SELECT * FROM optimization_runs WHERE id = ?", (run_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return dict(row)
+
+    def list_optimization_runs(
+        self,
+        *,
+        mode: str | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        """List optimization runs with SUMMARY columns only.
+
+        DB MEDIUM-4: Does NOT fetch history_json, baseline_text, or best_text
+        in list queries — these can be large blobs. Use get_optimization_run()
+        to fetch full details for a single run.
+
+        DB MEDIUM-5: Query uses the composite index (mode, created_at DESC)
+        efficiently for both filtered and unfiltered list queries.
+
+        Args:
+            mode: Optional filter — 'prompt' or 'tool_desc'. If None, all runs.
+            limit: Maximum number of rows to return (default 50).
+
+        Returns:
+            List of summary dicts with keys:
+            id, mode, created_at, baseline_score, baseline_cost,
+            best_score, best_cost, reason_for_stop, total_cb_spent, iterations.
+        """
+        summary_cols = (
+            "id, mode, created_at, baseline_score, baseline_cost, "
+            "best_score, best_cost, reason_for_stop, total_cb_spent, iterations"
+        )
+        if mode is not None:
+            rows = self.connection.execute(
+                f"SELECT {summary_cols} FROM optimization_runs "
+                "WHERE mode = ? ORDER BY created_at DESC LIMIT ?",
+                (mode, limit),
+            ).fetchall()
+        else:
+            rows = self.connection.execute(
+                f"SELECT {summary_cols} FROM optimization_runs "
+                "ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
 
 # ---------------------------------------------------------------------------

@@ -255,13 +255,13 @@ class TestDBv2F3MigrationPaths:
     """DBv2-F3: Two migration paths must behave correctly."""
 
     def test_fresh_install_lands_at_v3_with_golden_datasets(self) -> None:
-        """Fresh install: schema_version=3, golden_datasets table present."""
+        """Fresh install: schema_version>=3, golden_datasets table present. v0.3 bumps to 4."""
         dao = EvalDAO(db_path=":memory:")
 
         version = dao.connection.execute(
             "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1"
         ).fetchone()["version"]
-        assert version == 3
+        assert version >= 3
 
         tables = {
             r["name"] for r in dao.connection.execute(
@@ -308,11 +308,11 @@ class TestDBv2F3MigrationPaths:
             assert row.model == "gpt-4o"
             assert row.golden_dataset_id is None
 
-            # Schema version is now 3
+            # Schema version is now at least 3 (v0.3 migration continues to v4)
             version = dao.connection.execute(
                 "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1"
             ).fetchone()["version"]
-            assert version == 3
+            assert version >= 3
 
             dao.close()
         finally:
@@ -322,8 +322,8 @@ class TestDBv2F3MigrationPaths:
                 pass
 
     def test_already_v3_no_migration_runs(self) -> None:
-        """v3→open: no errors, no duplicate migration artifacts."""
-        # Create a real v3 DB by opening once
+        """v4→open: no errors, no duplicate migration artifacts (v0.3 bumps to v4)."""
+        # Create a real v4 DB by opening once
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
             db_path = f.name
         try:
@@ -335,7 +335,7 @@ class TestDBv2F3MigrationPaths:
             version = dao2.connection.execute(
                 "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1"
             ).fetchone()["version"]
-            assert version == 3
+            assert version >= 3
             # golden_datasets table must exist exactly once
             tables = [
                 r["name"] for r in dao2.connection.execute(

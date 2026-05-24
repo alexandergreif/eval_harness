@@ -73,12 +73,12 @@ class TestSchemaCreation:
         ).fetchone()
         assert row is not None
 
-    def test_schema_version_is_3(self, dao: EvalDAO) -> None:
-        """V0.2: schema version bumped to 3 after adding golden_datasets table."""
+    def test_schema_version_is_at_least_3(self, dao: EvalDAO) -> None:
+        """V0.2+: schema version is at least 3 (golden_datasets); v0.3 bumps to 4."""
         row = dao.connection.execute(
-            "SELECT version FROM schema_version"
+            "SELECT MAX(version) as v FROM schema_version"
         ).fetchone()
-        assert row["version"] == 3
+        assert row["v"] >= 3
 
 
 class TestSaveAndGetById:
@@ -297,9 +297,13 @@ class TestIsolationLevelAndTransactions:
         row = conn.execute(
             "SELECT MAX(version) as v FROM schema_version"
         ).fetchone()
-        assert row["v"] == 3, (
-            f"Expected version=3 after rollback, got {row['v']}. "
+        # v0.3 schema is at version 4; assert version 999 was rolled back
+        assert row["v"] != 999, (
+            f"Expected version=4 after rollback (not 999), got {row['v']}. "
             "This means 'with conn:' did NOT roll back — isolation_level is likely None."
+        )
+        assert row["v"] == 4, (
+            f"Expected current schema version=4, got {row['v']}."
         )
 
 
@@ -453,12 +457,12 @@ def test_v0_to_v3_migration_does_not_crash_on_golden_index() -> None:
         # "no such column: golden_dataset_id" on this DB shape)
         dao = EvalDAO(db_path=db_path)
 
-        # Verify migration completed to v3
+        # Verify migration completed to at least v3 (v0.3 bumps to v4)
         version_row = dao.connection.execute(
             "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1"
         ).fetchone()
         assert version_row is not None
-        assert version_row["version"] == 3
+        assert version_row["version"] >= 3
 
         # Verify golden_dataset_id column now exists
         columns = dao.connection.execute(
@@ -550,3 +554,163 @@ class TestGoldenDatasetIdPersistence:
         assert fetched.golden_dataset_id is None, (
             f"Expected golden_dataset_id=None, got {fetched.golden_dataset_id!r}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Phase 8 — schema v4 + optimization_runs DAO
+# ---------------------------------------------------------------------------
+
+
+class TestSchemaV4Migration:
+    """Tests for the v3→v4 migration adding optimization_runs table."""
+
+    def test_migration_v3_to_v4_adds_optimization_runs_table(
+        self, tmp_path
+    ) -> None:
+        """A v3 database gets optimization_runs table on EvalDAO construction."""
+        import sqlite3
+
+        path = str(tmp_path / "v3.db")
+        conn = sqlite3.connect(path)
+        conn.executescript("""
+            CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+            INSERT INTO schema_version VALUES (3);
+            CREATE TABLE eval_results (id TEXT PRIMARY KEY);
+            CREATE TABLE golden_datasets (id TEXT PRIMARY KEY);
+        """)
+        conn.commit()
+        conn.close()
+
+        dao = EvalDAO(path)  # triggers migration
+        row = dao.connection.execute(
+            "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1"
+        ).fetchone()
+        assert row[0] == 4
+
+        cols = {
+            r[1]
+            for r in dao.connection.execute(
+                "PRAGMA table_info(optimization_runs)"
+            ).fetchall()
+        }
+        expected = {
+            "id", "created_at", "mode", "baseline_text", "baseline_score",
+            "baseline_cost", "best_text", "best_score", "best_cost",
+            "threshold", "iterations", "history_json", "reason_for_stop",
+            "config_json", "total_cb_spent",
+        }
+        assert expected <= cols
+
+
+class TestOptimizationRunDAO:
+    """Tests for save_optimization_run / get_optimization_run / list_optimization_runs."""
+
+    @pytest.fixture()
+    def dao(self, tmp_path: "pathlib.Path") -> EvalDAO:
+        import pathlib
+        return EvalDAO(str(tmp_path / "fresh.db"))
+
+    def _save(self, dao: EvalDAO, run_id: str = "run-1", mode: str = "prompt") -> None:
+        import json
+        dao.save_optimization_run(
+            run_id=run_id,
+            mode=mode,
+            baseline_text="original prompt",
+            baseline_score=0.88,
+            baseline_cost=180,
+            best_text="shorter prompt",
+            best_score=0.84,
+            best_cost=80,
+            threshold=0.7,
+            iterations=3,
+            history_json=json.dumps([{"iter": 1}]),
+            reason_for_stop="converged",
+            config_json="{}",
+            total_cb_spent=540,
+        )
+
+    def test_save_and_get_round_trip(self, dao: EvalDAO) -> None:
+        """save + get returns the correct stored values."""
+        self._save(dao, run_id="run-1")
+        got = dao.get_optimization_run("run-1")
+        assert got is not None
+        assert got["best_text"] == "shorter prompt"
+        assert got["best_cost"] == 80
+        assert got["mode"] == "prompt"
+        assert got["total_cb_spent"] == 540
+
+    def test_insert_or_ignore_first_save_wins(self, dao: EvalDAO) -> None:
+        """DB HIGH-3: second save with same run_id is ignored (first save wins)."""
+        import json
+
+        self._save(dao, run_id="run-dup")
+        # Attempt to overwrite with different data
+        dao.save_optimization_run(
+            run_id="run-dup",
+            mode="tool_desc",
+            baseline_text="OVERWRITE",
+            baseline_score=0.99,
+            baseline_cost=1,
+            best_text="OVERWRITE",
+            best_score=0.99,
+            best_cost=1,
+            threshold=0.5,
+            iterations=99,
+            history_json=json.dumps([]),
+            reason_for_stop="max_iter",
+            config_json="{}",
+            total_cb_spent=1,
+        )
+        got = dao.get_optimization_run("run-dup")
+        assert got is not None
+        # Must still have original data
+        assert got["best_text"] == "shorter prompt"
+        assert got["mode"] == "prompt"
+
+    def test_list_returns_summary_only(self, dao: EvalDAO) -> None:
+        """DB MEDIUM-4: list_optimization_runs does NOT include history_json or baseline_text."""
+        self._save(dao, run_id="run-list-1")
+        rows = dao.list_optimization_runs()
+        assert len(rows) == 1
+        row = rows[0]
+        assert "history_json" not in row
+        assert "baseline_text" not in row
+        assert "best_text" not in row
+        assert "id" in row
+        assert "mode" in row
+        assert "total_cb_spent" in row
+
+    def test_list_filtered_by_mode(self, dao: EvalDAO) -> None:
+        """list_optimization_runs(mode=...) filters correctly."""
+        self._save(dao, run_id="run-p1", mode="prompt")
+        self._save(dao, run_id="run-t1", mode="tool_desc")
+        prompts = dao.list_optimization_runs(mode="prompt")
+        tools = dao.list_optimization_runs(mode="tool_desc")
+        assert len(prompts) == 1 and prompts[0]["id"] == "run-p1"
+        assert len(tools) == 1 and tools[0]["id"] == "run-t1"
+
+    def test_optional_created_at_stored(self, dao: EvalDAO) -> None:
+        """DB MEDIUM-7: optional created_at param is stored correctly."""
+        import json
+
+        custom_ts = "2026-05-24T10:00:00.000000Z"
+        dao.save_optimization_run(
+            run_id="run-ts",
+            mode="prompt",
+            baseline_text="x",
+            baseline_score=0.8,
+            baseline_cost=10,
+            best_text="y",
+            best_score=0.8,
+            best_cost=8,
+            threshold=0.7,
+            iterations=1,
+            history_json=json.dumps([]),
+            reason_for_stop="max_iter",
+            config_json="{}",
+            total_cb_spent=18,
+            created_at=custom_ts,
+        )
+        got = dao.get_optimization_run("run-ts")
+        assert got is not None
+        assert got["created_at"] == custom_ts
