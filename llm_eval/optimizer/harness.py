@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from statistics import mean
+from statistics import mean, stdev
 from typing import Protocol
 
 from llm_eval import run_eval
@@ -109,7 +109,13 @@ class PromptEvalHarness:
                 )
             total_cost = sum(costs)
             mean_score = mean(scores) if scores else 0.0
-            return EvalScore(value=mean_score, cb_cost=total_cost)
+            cost_variance = stdev(costs) if len(costs) >= 2 else 0.0
+            return EvalScore(
+                value=mean_score,
+                cb_cost=total_cost,
+                cost_variance=cost_variance,
+                metadata={"unknown_count": 0, "n_runs": len(scores)},
+            )
         finally:
             try:
                 self.bb_client.delete_agent_task(scratch_id)

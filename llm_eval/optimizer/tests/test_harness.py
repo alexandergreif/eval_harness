@@ -102,12 +102,13 @@ def test_prompt_harness_deletes_task_even_on_eval_failure(monkeypatch):
 
 
 def test_prompt_harness_averages_scores_and_sums_costs(monkeypatch):
-    """Multiple queries: score is averaged, cost is summed."""
+    """Multiple queries: score is averaged, cost is summed, variance computed, n_runs set."""
     bb = MagicMock()
     bb.create_agent_task.return_value = "scratch-3"
+    # Use replies of different lengths so per-run costs vary → cost_variance > 0
     bb.run_user_input.side_effect = [
-        MagicMock(text="reply1", model="m", raw={}),
-        MagicMock(text="reply22", model="m", raw={}),
+        MagicMock(text="reply1", model="m", raw={}),    # cost = len("reply1")  = 6
+        MagicMock(text="reply22", model="m", raw={}),   # cost = len("reply22") = 7
     ]
     scores_iter = iter([0.7, 0.9])
 
@@ -136,6 +137,15 @@ def test_prompt_harness_averages_scores_and_sums_costs(monkeypatch):
     assert isinstance(result, EvalScore)
     assert result.value == pytest.approx(0.8)
     assert result.cb_cost == len("reply1") + len("reply22")
+    # Spec M8: cost_variance = stdev(per-run costs) when len(costs) >= 2
+    # costs = [6, 7] → stdev ≈ 0.707
+    assert result.cost_variance > 0.0, (
+        f"cost_variance must be > 0.0 when per-run costs differ, got {result.cost_variance}"
+    )
+    # Spec M8: metadata must include n_runs = number of queries executed
+    assert result.metadata.get("n_runs") == 2, (
+        f"metadata['n_runs'] must equal number of queries (2), got {result.metadata}"
+    )
 
 
 # ---------------------------------------------------------------------------
