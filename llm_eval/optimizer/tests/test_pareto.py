@@ -281,3 +281,51 @@ def test_none_value_variant_recorded_as_judge_unknown_failure():
     assert FailureReason.JUDGE_UNKNOWN in failure_reasons, (
         f"Expected JUDGE_UNKNOWN in failures, got: {log.failures}"
     )
+
+
+# ---------------------------------------------------------------------------
+# FIND-2 — per_task_timeout must apply to as_completed iterator, not fut.result()
+# ---------------------------------------------------------------------------
+
+def test_per_task_timeout_kills_hung_strategy():
+    """FIND-2: A strategy that sleeps longer than per_task_timeout must be
+    recorded as TIMEOUT failure and optimize() must return in ~timeout seconds,
+    not in the strategy's sleep duration."""
+    import time
+
+    class _HungStrategy:
+        name = "hung"
+        deterministic = True
+
+        def apply(self, text, llm=None):
+            time.sleep(5)  # far longer than per_task_timeout
+            return text + "-modified"
+
+    h = _Harness({"orig": (0.9, 100)})
+    opt = ParetoOptimizer(
+        harness=h,
+        strategies=[_HungStrategy()],
+        cost_estimator=None,
+        threshold=0.7,
+        max_iter=1,
+        cb_budget=100_000,
+        concurrency=1,
+        per_task_timeout=0.5,  # 500ms — should expire before the 5s sleep
+    )
+
+    start = time.monotonic()
+    run = opt.optimize("orig")
+    elapsed = time.monotonic() - start
+
+    # Must finish well before the 5s sleep duration
+    assert elapsed < 3.0, f"optimize() took {elapsed:.2f}s — timeout not enforced"
+
+    # The hung strategy must be recorded as a TIMEOUT failure
+    assert len(run.history) == 1, "Expected exactly one iteration log"
+    log = run.history[0]
+    failure_reasons = [reason for _, reason in log.failures]
+    assert FailureReason.TIMEOUT in failure_reasons, (
+        f"Expected TIMEOUT in failures, got: {log.failures}"
+    )
+    failure_names = [name for name, _ in log.failures]
+    assert "hung" in failure_names, f"Expected 'hung' in failure names, got: {failure_names}"

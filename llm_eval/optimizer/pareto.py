@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field
 
 from llm_eval.optimizer.front import pareto_front
@@ -48,6 +49,28 @@ def _eval_score_to_variant(
         iter=iter,
         variance=score.cost_variance,
     )
+
+
+def _failure_reason_from_exc(exc: BaseException) -> FailureReason:
+    """Classify an exception into a FailureReason.
+
+    Returns TIMEOUT for TimeoutError / FuturesTimeoutError / exceptions
+    whose class name contains "Timeout"; returns NETWORK for everything else.
+    """
+    if isinstance(exc, (TimeoutError, FuturesTimeoutError)):
+        return FailureReason.TIMEOUT
+    if "Timeout" in type(exc).__name__:
+        return FailureReason.TIMEOUT
+    return FailureReason.NETWORK
+
+
+def _failure_reason_from_err_kind(err_kind: str) -> FailureReason:
+    """Classify a strategy failure by its exception class name string.
+
+    Used for the '__failed__' sentinel path where the exception was caught
+    inside the strategy thread and its type name was recorded as err_kind.
+    """
+    return FailureReason.TIMEOUT if "Timeout" in err_kind else FailureReason.NETWORK
 
 
 @dataclass
@@ -156,45 +179,56 @@ class ParetoOptimizer:
                     log.warning("strategy %s failed: %r", strategy.name, exc)
                     return ("__failed__", strategy.name, type(exc).__name__)
 
-            with ThreadPoolExecutor(max_workers=self.concurrency) as executor:
+            executor = ThreadPoolExecutor(max_workers=self.concurrency)
+            try:
                 futures = {
                     executor.submit(_run, s): s for s in self.strategies
                 }
-                for fut in as_completed(futures):
-                    try:
-                        result = fut.result(timeout=self.per_task_timeout)
-                    except Exception as exc:
-                        failures.append((futures[fut].name, FailureReason.NETWORK))
-                        continue
+                try:
+                    for fut in as_completed(futures, timeout=self.per_task_timeout):
+                        try:
+                            result = fut.result()
+                        except Exception as exc:
+                            failures.append((futures[fut].name, _failure_reason_from_exc(exc)))
+                            continue
 
-                    if result is None:
-                        continue  # no-op strategy
+                        if result is None:
+                            continue  # no-op strategy
 
-                    if (
-                        isinstance(result, tuple)
-                        and result
-                        and result[0] == "__failed__"
-                    ):
-                        _, strat_name, err_kind = result
-                        failures.append((strat_name, FailureReason.NETWORK))
-                        continue
+                        if (
+                            isinstance(result, tuple)
+                            and result
+                            and result[0] == "__failed__"
+                        ):
+                            _, strat_name, err_kind = result
+                            failures.append((strat_name, _failure_reason_from_err_kind(err_kind)))
+                            continue
 
-                    # Unpack (text, EvalScore, strategy_name)
-                    var_text, eval_score, strat_name = result
+                        # Unpack (text, EvalScore, strategy_name)
+                        var_text, eval_score, strat_name = result
 
-                    # GAP-FIX 1d — Filter None-value variants (Spec Phase R.4)
-                    if eval_score.value is None:
-                        log.warning(
-                            "strategy %s produced None-value EvalScore (judge abstained) — dropping",
-                            strat_name,
-                        )
-                        failures.append((strat_name, FailureReason.JUDGE_UNKNOWN))
+                        # GAP-FIX 1d — Filter None-value variants (Spec Phase R.4)
+                        if eval_score.value is None:
+                            log.warning(
+                                "strategy %s produced None-value EvalScore (judge abstained) — dropping",
+                                strat_name,
+                            )
+                            failures.append((strat_name, FailureReason.JUDGE_UNKNOWN))
+                            total_cb_spent += eval_score.cb_cost
+                            continue
+
+                        variant = _eval_score_to_variant(var_text, eval_score, strat_name, it)
+                        iter_variants.append(variant)
                         total_cb_spent += eval_score.cb_cost
-                        continue
-
-                    variant = _eval_score_to_variant(var_text, eval_score, strat_name, it)
-                    iter_variants.append(variant)
-                    total_cb_spent += eval_score.cb_cost
+                except FuturesTimeoutError:
+                    # as_completed timed out — mark all not-yet-done futures as TIMEOUT.
+                    # Shut down without waiting so hung threads don't block the caller.
+                    for fut, strat in futures.items():
+                        if not fut.done():
+                            failures.append((strat.name, FailureReason.TIMEOUT))
+            finally:
+                # wait=False: don't block on hung threads; daemon threads will clean up.
+                executor.shutdown(wait=False)
 
             # Pareto filter: include current best so it stays if it still dominates
             candidates = [best, *iter_variants]
