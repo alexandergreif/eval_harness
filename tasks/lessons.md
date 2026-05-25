@@ -280,3 +280,39 @@
 **Pattern:** `run_shrink_prompt` and `run_user_input` called the same endpoint as `send_judge_request` but parsed the top-level JSON dict instead of `data["body"]`. The mock in the test used the wrong flat shape, so the bug passed all tests. The correct pattern (`envelope["body"]["content"]`) was already established in the canonical method.
 
 **Rule:** When writing a test for a new HTTP client method that calls the same endpoint as an existing method, copy the mock response shape verbatim from the existing test. Never invent a new response shape for the same endpoint — if the shapes differ, one is wrong and you've just hidden the bug.
+
+## 2026-05-25 — fde-tester V0.3 loop-1-verify — __failed__ sentinel TIMEOUT path needs its own test
+
+**Pattern:** `_failure_reason_from_err_kind(err_kind)` (the `__failed__` sentinel code path in `pareto.py`) is tested for the NETWORK case (RuntimeError raises → returns NETWORK) but not for the TIMEOUT case. The only way to reach `_failure_reason_from_err_kind` with a "Timeout" err_kind is for a strategy's `apply()` to catch its own exception and return `("__failed__", name, "TimeoutError")`. The existing `test_timeout_exception_recorded_as_timeout_reason` exercises `_failure_reason_from_exc` (the `fut.result()` exception path), NOT `_failure_reason_from_err_kind`.
+
+**Rule:** When two helper functions share the same classification contract (TIMEOUT vs NETWORK), each must have its own test for each variant. For `_failure_reason_from_err_kind`: write a strategy whose `apply()` internally catches a TimeoutError and returns the `__failed__` tuple with `"TimeoutError"` as err_kind, then assert `FailureReason.TIMEOUT` in the iteration failures. The coverage gap is at `pareto.py:73` — the TIMEOUT branch of `_failure_reason_from_err_kind`.
+
+## 2026-05-25 — fde-tester V0.3 loop-1-verify — executor.shutdown(wait=False) is the critical correctness detail for timeout enforcement
+
+**Pattern:** The fix for FIND-2 required TWO coordinated changes: (1) moving the timeout from `fut.result(timeout=N)` to `as_completed(futures, timeout=N)`, and (2) switching from `with ThreadPoolExecutor(...) as executor` to explicit `executor = ThreadPoolExecutor(...) / executor.shutdown(wait=False)`. Without the second change, `__exit__` blocks for up to the remaining thread sleep duration even after `FuturesTimeoutError` is caught, negating the timeout. The wall-clock test (`elapsed < 3.0` with a 5s sleep) is the canonical proof that BOTH changes are working together.
+
+**Rule:** When verifying a ThreadPoolExecutor + as_completed timeout fix, always assert wall-clock elapsed time in the test — NOT just that a TIMEOUT failure was recorded. The failure record can be correct even if the timeout is broken (e.g. if the thread finishes before the timeout). The wall-clock assertion is the only proof that hung threads don't block the caller.
+
+## 2026-05-25 — fde-bug-scanner V0.3 rescan loop 1 — str(dict.get(key, "")) converts null JSON values to the literal string "None"
+
+**Pattern:** When fixing a response-envelope parse bug by adding `body = data.get("body", {})`, the next line `str(body.get("content", ""))` looks safe but is not. `dict.get(key, default)` only returns the default when the key is ABSENT. If the key is present with a `null` JSON value, Python's `json.loads` returns `None`, and `body.get("content", "")` returns `None` — not `""`. Then `str(None)` = `"None"`. The result is that a null API field becomes the literal string `"None"` passed to downstream code.
+
+**Rule:** Never use `str(d.get(key, ""))` to coerce a potentially-null JSON field to a safe string. Use `val = d.get(key); result = val if isinstance(val, str) else ""` instead. This is the pattern used by `run_shrink_prompt` and it is correct. Any sibling method that uses `str(d.get(...))` on a field that may be null in the API response has this latent bug.
+
+## 2026-05-25 — fde-reviewer V0.3 — Spec's inner-loop variance (runs_per_query) vs implementation's cross-query variance are statistically different
+
+**Pattern:** The spec defined `runs_per_query: int = 3` with a nested `for _ in range(runs_per_query)` loop per query, measuring cost stability (intra-query variance: "how much does cost vary when I run the same query N times?"). The implementation ran each query once (no inner loop), computing variance across different queries (inter-query variance: "how much does cost vary between different queries?"). Both produce a meaningful number, but they answer different statistical questions. The UI labels the metric "Stability" without clarifying which kind of variance it measures.
+
+**Rule:** When a spec defines a variance metric with an explicit loop structure, the implementation MUST match the loop nesting or explicitly document the deviation. "Variance" is ambiguous without specifying what varies (across runs of the same input vs. across different inputs). If the implementation intentionally simplifies (e.g., dropping the inner loop to reduce LLM calls for a demo), add a code comment and update the spec/docs to reflect the actual measurement.
+
+## 2026-05-25 — fde-developer (warnings-fix pass) — Existing tests that verify cost equality must be updated when runs_per_query default changes
+
+**Pattern:** When a dataclass gains a new field with a non-trivial default (e.g., `runs_per_query: int = 3`), existing tests that use the constructor without that field will silently get the new default. If those tests assert on total cost (`cb_cost == len(reply)`) or call counts that depend on the OLD single-run behavior, they fail with misleading assertion errors (expected 9, got 27 — because 3 runs × cost). The tests are not wrong, but their fixture setup no longer matches the changed defaults.
+
+**Rule:** When adding a field with a new default to a dataclass that existing tests construct without that field: (1) search all test constructors for usages without the new kwarg, (2) for tests that assert on quantities proportional to the run count (cost sums, call counts), explicitly pin the old behavior by passing the explicit value (e.g. `runs_per_query=1`), and (3) add a note in the test comment explaining why the explicit value is used.
+
+## 2026-05-25 — fde-developer (warnings-fix pass) — Private dataclass fields with field(default=None) appear in __init__ signature
+
+**Pattern:** Adding `_sweep_client: object | None = field(default=None, repr=False)` to a `@dataclass` class makes it a named parameter in `__init__`. Any test or code that constructs `ParetoOptimizer(**kwargs)` without including `_sweep_client` will work fine (it defaults to None), but callers who try to pass `_sweep_client=...` directly will find the underscore name in the signature — which looks like a private attribute but is technically public in `__init__`. This creates a confusing API surface.
+
+**Rule:** When adding private configuration state to a dataclass, prefer the `set_X()` method pattern (as done for `set_sweep_client`) over adding `_field` parameters to the constructor. If you must use a field, use `field(default=None, repr=False, init=False)` and set it in `__post_init__` or a setter — NOT as a constructor parameter. The `init=False` prevents the field from appearing in `__init__`.

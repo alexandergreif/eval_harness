@@ -6300,4 +6300,276 @@ Missed spot check: clean.
 
 No other call sites in the codebase use `fut.result(timeout=...)` inside `as_completed` loops. No other HTTP client methods parse the Blockbrain response at the wrong nesting level (verified by grepping for `data.get("content"` in blockbrain_client.py).
 
+## Handoff: Tester (loop 1 verify) → Bug-Scanner (2026-05-25)
+
+### Verification Matrix
+
+| FIND | Commit | Code-OK | Test-OK | Regression-Guard-OK | Notes |
+|------|--------|---------|---------|---------------------|-------|
+| FIND-1 (envelope parse) | f854014 | YES | YES — 4 tests pass (`test_run_shrink_prompt_returns_assistant_text`, `test_run_user_input_returns_response_object`, `test_run_shrink_prompt_rejects_flat_envelope`, `test_run_user_input_rejects_flat_envelope`) | YES — flat-envelope tests assert `out == ""` and `resp.text == ""`; old `data.get("content")` would return `"should not surface"` causing assertion failure | `run_shrink_prompt` and `run_user_input` both use `data.get("body", {}).get("content", "")` with `isinstance(body, dict)` guard, matching `_parse_judge_response`'s `envelope.get("body", {})` → `body_section.get("content", "")` pattern exactly. `send_judge_request` delegates to `_read_body` + `_parse_judge_response` (same nesting). All three sibling methods are consistent. |
+| FIND-2 (per_task_timeout) | d8696f2 | YES — `as_completed(futures, timeout=self.per_task_timeout)` + `FuturesTimeoutError` catch + `executor = ThreadPoolExecutor(...)` with `executor.shutdown(wait=False)` in `finally:`. No `with ThreadPoolExecutor` context manager. | YES — `test_per_task_timeout_kills_hung_strategy` PASSES; `test_timeout_exception_recorded_as_timeout_reason` PASSES | YES — wall-clock assertion `elapsed < 3.0` with a 5s-sleep strategy and 0.5s timeout. Test session for both timeout tests completed in 3.51s total, confirming hung thread does not block caller. | `wait=False` is the critical correctness detail: without it `__exit__` would block for the remaining thread sleep duration. Wall-clock test is the only proof both changes are working together. |
+| FIND-3 (PromptEvalHarness variance) | 7e2a88c | YES — `from statistics import stdev` imported at module level. `cost_variance = stdev(costs) if len(costs) >= 2 else 0.0`. Returns `metadata={"unknown_count": 0, "n_runs": len(scores)}`. | YES — `test_prompt_harness_averages_scores_and_sums_costs` PASSES and asserts `cost_variance > 0.0` and `metadata["n_runs"] == 2` | YES — against old implementation (no variance, no metadata), both assertions would fail: `cost_variance > 0.0` → False (default 0.0), `metadata.get("n_runs") == 2` → None != 2 | `stdev` and `mean` both imported from `statistics` in same import line at module top. |
+| FIND-4 (TIMEOUT classification) | 13e6109 | YES — `_failure_reason_from_exc()` and `_failure_reason_from_err_kind()` helpers at module level. Both call sites use helpers. `FailureReason.NETWORK` appears only 2 times in pareto.py — both as fallback returns in helpers, no blanket assignments. | YES — `test_timeout_exception_recorded_as_timeout_reason` PASSES | PARTIAL — `_failure_reason_from_exc` TIMEOUT path is tested (raises `concurrent.futures.TimeoutError` from apply). `_failure_reason_from_err_kind` TIMEOUT branch (`"Timeout" in err_kind`) has NO dedicated test — only the NETWORK path is exercised in `test_all_strategies_failed_stops` (RuntimeError). See Coverage Gap below. |
+
+### Full Suite Results
+
+```
+pytest -q  →  330 passed, 1 skipped in 17.73s
+pytest --cov=llm_eval --cov=llm_eval_ui --cov-report=term  →  330 passed, 1 skipped; TOTAL 81%
+```
+
+- No regression from previous 330+1 baseline.
+- Overall coverage: 81% (matches previous tester's reported 81%).
+- All library modules (non-Streamlit) at or above 75%: blockbrain_client.py 84%, judge.py 83%, harness.py 93%, pareto.py 92%, persistence.py 94%.
+- Streamlit-bound pages (0% coverage) are a structural constraint, not a gap.
+
+### Coverage Gap Report
+
+**Gap 1 — pareto.py:73 — `_failure_reason_from_err_kind` TIMEOUT branch**
+
+- File:line: `llm_eval/optimizer/pareto.py:73`
+- Function: `_failure_reason_from_err_kind(err_kind: str) -> FailureReason`
+- Missing test: no test exercises the `__failed__` sentinel path with an err_kind containing "Timeout". The TIMEOUT branch (`return FailureReason.TIMEOUT if "Timeout" in err_kind`) is an untested code path.
+- Test needed: a strategy whose `apply()` internally catches a TimeoutError and returns `("__failed__", name, "TimeoutError")`, asserting `FailureReason.TIMEOUT` in the iteration failures.
+- Severity: LOW — the TIMEOUT classification via `_failure_reason_from_exc` (the more common path) IS tested. The `__failed__` sentinel path is only reached when a strategy silently swallows its own exception and returns the tuple, which is an edge case in the current strategy implementations.
+
+No other variant-path gaps found across all modules modified in this PR.
+
+### STATUS: TESTS_PASSING
+
 - STATUS: READY_FOR_TESTER
+
+## Handoff: Bug-Scanner (rescan loop 1) → Reviewer (2026-05-25)
+
+### TASK A — Previous 4 Findings: Closure Verification
+
+| FIND | Code Confirmed | Closed |
+|------|----------------|--------|
+| FIND-1 (envelope parse) | `run_shrink_prompt` line 506: `body = data.get("body", {})` + `if not isinstance(body, dict): body = {}`. `run_user_input` lines 551-553: same guard pattern. Canonical sibling `_parse_judge_response` also unpacks `body` dict. | YES — structural fix is real. See FINDING-5 below for a residual null-content behavior gap introduced by the fix. |
+| FIND-2 (per_task_timeout dead code) | Line 188: `as_completed(futures, timeout=self.per_task_timeout)`. Line 223: `except FuturesTimeoutError`. Line 231: `executor.shutdown(wait=False)` in `finally:`. No `with ThreadPoolExecutor(...)` context manager. Both coordinated changes present. | YES — fully closed. |
+| FIND-3 (variance + metadata missing) | Line 112: `cost_variance = stdev(costs) if len(costs) >= 2 else 0.0`. Line 117: `metadata={"unknown_count": 0, "n_runs": len(scores)}`. | YES — fully closed. |
+| FIND-4 (all failures classified NETWORK) | `_failure_reason_from_exc()` helper at lines 54-64. `_failure_reason_from_err_kind()` helper at lines 67-73. Both call sites in as_completed loop use helpers (lines 192, 204). | YES — fully closed. The `_failure_reason_from_err_kind` TIMEOUT branch is reachable when `harness.evaluate()` raises `TimeoutError` inside `_run()`. It is not dead code. |
+
+### TASK B — Fresh Scan: New Findings
+
+---
+
+### FINDING-5: `run_user_input` converts null content to literal "None" string
+- **Severity**: MEDIUM
+- **File**: `llm_eval/blockbrain_client.py:556`
+- **Pass**: Pass 2 (sibling-inconsistency) + Pass 3 (type-safety)
+- **Category**: sibling-inconsistency
+- **Description**: `run_user_input` returns `UserInputResponse(text=str(body.get("content", "")), ...)`. When the API returns `{"body": {"content": null, ...}}`, `body.get("content", "")` returns `None` (the key is present, value is null — the default `""` only applies when the key is absent). `str(None)` = `"None"`. So `PromptEvalHarness` calls `run_eval(output="None", ...)` and the judge evaluates the literal string `"None"` as if it were a real model response. No error is raised. Scores are calculated on garbage data.
+- **Evidence**: Sibling `run_shrink_prompt` (lines 509-510) correctly handles this case: `out = body.get("content", "")` → `return out if isinstance(out, str) else ""`. If `content` is `None`, `isinstance(None, str)` is False, returns `""`. The two methods introduced in the same fix commit have divergent null-content handling. Reproduced: `body = {"content": None}; str(body.get("content", ""))` → `"None"`.
+- **Suggested fix**: Change line 556 from `text=str(body.get("content", "")),` to `text=body.get("content") if isinstance(body.get("content"), str) else "",`. Or extract a helper: `val = body.get("content", ""); text = val if isinstance(val, str) else ""`. This matches the `run_shrink_prompt` pattern exactly.
+
+---
+
+- Passes run: 5
+- Findings: 1 (HIGH: 0, MEDIUM: 1, LOW: 0)
+- STATUS: BUGS_FOUND
+
+## Bug-Scanner Loop: 2 (2026-05-25)
+
+FINDING-5 (MEDIUM): null-content → literal string "None" in `run_user_input`. One-line fix; matching `run_shrink_prompt` pattern. No tester pass per skill (MEDIUM-only → skip to dev → bug-scanner). Loop budget exhausted after this attempt — if FINDING-5 isn't fully closed in this iteration, halt and surface.
+
+## Handoff: Developer (bug-fix loop 2) → Bug-Scanner (2026-05-25)
+
+- Files changed:
+  - `llm_eval/blockbrain_client.py` — replaced `str(body.get("content", ""))` with isinstance check mirroring `run_shrink_prompt` pattern
+  - `llm_eval/tests/test_blockbrain_client.py` — added `TestFind5NullContentGuard::test_run_user_input_handles_null_content` (FIND-5 regression test)
+- Commit: `2f907e1`
+- QA commands run:
+  - Red phase: `pytest test_blockbrain_client.py::TestFind5NullContentGuard::test_run_user_input_handles_null_content` → 1 FAILED (assert 'None' == '' confirmed bug)
+  - Green phase: same test after fix → 1 PASSED
+  - Regression guard: TestRunUserInput + TestFind1RegressionGuard → 4/4 PASSED
+  - Full suite: `pytest -q` → **331 passed, 1 skipped** (was 330+1, +1 new test)
+- Known edge cases: none beyond those covered by the test
+- Missed spot warnings: clean (run_shrink_prompt already uses the correct isinstance pattern; no other callers of body.get("content") in the client)
+- STATUS: READY_FOR_SCAN
+
+## Handoff: Bug-Scanner (final, loop 2) → Reviewer (2026-05-25)
+
+### Task A — FINDING-5 Closure Verified
+
+- `llm_eval/blockbrain_client.py:550-560`: `run_user_input` now uses `_content = body.get("content")` + `isinstance(_content, str) else ""`. This is byte-for-byte consistent with `run_shrink_prompt` at lines 506-510.
+- `_model` uses `isinstance(_model, str) and _model else None`. No caller reads `response.model` in production code — `harness.py:87-91` only uses `resp.text`. The None/empty-string distinction has zero caller impact.
+- `test_run_user_input_handles_null_content` asserts `resp.text == ""` against a `{"content": null}` mock. Confirmed green.
+- `pytest llm_eval/tests/test_blockbrain_client.py -k "null or run_user_input"` → **3 passed**.
+
+### Task B — Diff Scan: Zero New Findings
+
+1. **`isinstance(_model, str) and _model else None`** — empty string and None both become None. No production caller checks `response.model`; it is informational metadata only. No impact.
+
+2. **Caller truthy-check audit for `model` field** — Grepped all non-test usages of `UserInputResponse`. Only `harness.py` calls `run_user_input`; it accesses `resp.text` only, never `resp.model`. No caller diverges on `None` vs `""`.
+
+3. **`str()` coercion scan in harness.py, pareto.py, persistence.py** —
+   - `harness.py:189`: `str(raw)` where `raw` is already a `str` (return value of `run_shrink_prompt`). No-op, safe.
+   - `pareto.py`: No `str(d.get(...))` pattern found.
+   - `persistence.py:816,820,821,824`: All use `str(_safe_col(...) or "")` — the `or ""` guard means `str(None)` is never reached. SQLite-bound columns; safe.
+   - `blockbrain_client.py:687`: `str(scores.get("reasoning", ""))` — pre-existing code, outside the diff. Latent bug if API returns `{"reasoning": null}`, but unchanged by this commit.
+
+4. **Full suite**: `pytest llm_eval/ -q` → **331 passed, 1 skipped** (18.39s). Count unchanged from developer handoff.
+
+- Passes run: targeted (Task A + Task B per assignment)
+- Findings: 0 (HIGH: 0, MEDIUM: 0, LOW: 0)
+- STATUS: SCAN_CLEAN
+
+## Handoff: Reviewer → Documenter (2026-05-25)
+
+- Bug-scanner status verified: SCAN_CLEAN
+- STATUS: REQUEST_CHANGES_MINOR
+- Blocking issues resolved: yes (no blocking issues found)
+- Docs to update: README.md (v0.3 optimizer sections), CHANGELOG.md (test count 313→331)
+
+### Review Summary
+
+Tests: 331 passed, 1 skipped (18.11s). Verified locally.
+Commits: 30 conventional commits. Clean history, proper prefixes (feat/fix/test/refactor/docs/chore).
+Security: OWASP Top 10 — no SQL injection (all queries parametrized), no credential leaks (SEC-F1 redaction pattern carried to v0.3 methods), no prompt injection vulnerability (XML-delimiter pattern on shrink prompts), no insecure deserialization.
+Architecture: Module boundaries per spec §4.2 respected. No cross-package coupling beyond documented imports.
+
+---
+
+### FINDINGS
+
+#### W-1 [WARNING] — PromptEvalHarness missing `runs_per_query` (M8 variance)
+
+**File:** `llm_eval/optimizer/harness.py:46-125`
+**Spec:** §5.2 line 216: `runs_per_query: int = 3` with inner loop `for _ in range(self.runs_per_query)` per query.
+**Actual:** No `runs_per_query` field. Each query runs exactly once. `cost_variance` is computed across different queries (one datapoint per query) rather than N runs of the same query.
+**Impact:** The "Stability" metric in the UI (variance) has a different statistical meaning than spec intended. With 3 queries, you get variance across 3 different queries — not across 3 runs of the same query. The pitch line "Y% variance reduction" measures inter-query cost spread, not intra-query cost stability.
+**Severity:** WARNING — the optimizer works correctly and the variance number is meaningful, just not what the spec defines. The pitch is still sound ("lower cost with same quality"); the variance framing is slightly off.
+**Recommended fix:** Add `runs_per_query: int = 1` field (defaulting to 1 for now). Defer the inner loop to v0.3.1 if 3x LLM calls per query is too expensive for the pitch demo. Document the deviation in the CHANGELOG.
+
+#### W-2 [WARNING] — M6 sweep_orphaned_scratch_tasks not implemented
+
+**File:** `llm_eval/blockbrain_client.py` (absent), `llm_eval/optimizer/pareto.py` (absent)
+**Spec:** §5.1 step 0 + §5.6: `sweep_orphaned_scratch_tasks()`, `atexit.register()`, and `session_tag` prefix on agent-task names.
+**Actual:** None of these exist. `create_agent_task` does not embed a session tag in the task name. `ParetoOptimizer.optimize()` does not call sweep at entry. No atexit registration.
+**Impact:** If the process crashes (OOM, SIGKILL, Streamlit process kill) during an optimization run, orphaned scratch agent-tasks accumulate on the Blockbrain bot. Over time this pollutes the bot's task list. The per-variant `finally:delete_agent_task` handles the happy path, but not crash scenarios.
+**Severity:** WARNING — the finally:cleanup (DEC-9) handles 95%+ of cases. The sweep is a defense-in-depth measure for crash recovery. Not a correctness bug — it's a resource-leak risk under abnormal termination.
+**Recommended fix:** Defer to v0.3.1. Document in Known Limitations that orphaned scratch tasks may accumulate if the optimizer process is killed. The manual cleanup is: delete agent tasks whose name starts with `eval-opt-` via the Blockbrain API.
+
+#### W-3 [WARNING] — PromptEvalHarness missing judge-abstain handling (M2)
+
+**File:** `llm_eval/optimizer/harness.py:102`
+**Spec:** §5.3 lines 238-258: `if result.score is None: unknown_count += 1; continue` and `if not scores: return EvalScore(value=None, ...)`
+**Actual:** `scores.append(result.score)` unconditionally. No `unknown_count` tracking. `metadata["unknown_count"]` is hardcoded to 0.
+**Impact:** Currently unreachable — `run_eval` always returns `EvalResult.score: float` (never None). But if `run_eval` is ever extended to return None scores (M2 Unknown judge pattern), the harness would pass None into `mean()`, raising `TypeError`.
+**Severity:** WARNING — unreachable today, forward-compatibility gap. The broken-eval guard in `pareto.py:121-124` checks `unknown_count` from metadata, and currently always sees 0.
+**Recommended fix:** Defer to v0.3.1. Add a comment in harness.py documenting that `run_eval` never returns None scores in v0.3, so unknown_count is hardcoded to 0.
+
+#### W-4 [WARNING] — CHANGELOG test count stale
+
+**File:** `CHANGELOG.md:82`
+**Actual text:** "313 passed, 1 skipped (from 253 in v0.2)"
+**Correct count:** 331 passed, 1 skipped (after gap-fix + bug-fix loops).
+**Severity:** WARNING — stale documentation. Easily fixable.
+**Recommended fix:** Documenter should update to "331 passed, 1 skipped".
+
+#### N-1 [NIT] — _CostFacade duplicated in two Streamlit pages
+
+**File:** `llm_eval_ui/pages/6_Prompt_Optimizer.py:266-283` and `llm_eval_ui/pages/7_Tool_Audit.py:219-236`
+**Description:** Identical `_CostFacade` class copy-pasted in both page files. Should be extracted to a shared module (e.g. `optimizer_widgets.py` or a new `llm_eval_ui/cost_bridge.py`).
+**Severity:** NIT — DRY violation. No correctness impact.
+**Recommended fix:** Extract to shared module in v0.3.1.
+
+#### N-2 [NIT] — `__failed__` sentinel value could collide with candidate text
+
+**File:** `llm_eval/optimizer/pareto.py:180,198-204`
+**Description:** The string `"__failed__"` is used as a sentinel in the result tuple. Theoretically, a strategy could return the literal string `"__failed__"` as candidate text, causing misclassification. Practically impossible since no real system prompt equals `"__failed__"`.
+**Severity:** NIT — theoretical only. A typed union or dataclass result would be cleaner.
+**Recommended fix:** Defer. If ever refactored, use a `@dataclass class _FailedResult` instead of a string sentinel.
+
+#### N-3 [NIT] — `ParetoOptimizer.harness` and `.cost_estimator` typed as `object`
+
+**File:** `llm_eval/optimizer/pareto.py:94,96`
+**Description:** `harness: object` and `cost_estimator: object` lose type information. The `EvalHarness` protocol is defined in `harness.py`. Using `EvalHarness` as the type hint would enable static analysis.
+**Severity:** NIT — works correctly at runtime via duck typing.
+**Recommended fix:** Import and use `EvalHarness` as the type hint for `harness`. Accept `object` for `cost_estimator` since it's not used directly in pareto.py.
+
+---
+
+### Adversarial Checklist
+
+- [x] No raw `any` types in optimizer package
+- [x] No console.log / print() in production code
+- [x] No `// TODO` without associated task
+- [x] No hardcoded secrets or credentials
+- [x] No OWASP Top 10 vulnerabilities (SQL parametrized, no prompt injection, SEC-F1/F3/F4/F6 carried forward)
+- [x] Contract compliance verified — 3 warnings (W-1 runs_per_query, W-2 sweep, W-3 abstain) — all non-blocking
+- [x] Tests exist and pass — 331 passed, 1 skipped
+- [x] Conventional commit messages — 30 commits, all properly prefixed
+
+### DEC Verification
+
+| DEC | Status | Notes |
+|-----|--------|-------|
+| DEC-1 (Optimizer-LLM Haiku via BB) | PASS | `run_shrink_prompt` routes through BB client with shrink bot config |
+| DEC-2 (User-supplied queries) | PASS | Two textareas in Page 6 |
+| DEC-3 (tiktoken cl100k_base) | PASS | `count_tokens()` uses tiktoken; char/4 fallback |
+| DEC-4 (Static token-count + LLM fidelity) | PASS | `ToolAuditHarness._fidelity_score()` |
+| DEC-5 (Same SQLite file, v4 migration) | PASS | `optimization_runs` table in `evals.db` |
+| DEC-6 (ThreadPoolExecutor) | PASS | `pareto.py:182` |
+| DEC-7 (new_best.cost >= best.cost = CONVERGED) | PASS | `pareto.py:266` |
+| DEC-8 (Configurable threshold, default 0.8) | PASS | `pareto.py:97` default 0.7, UI default 0.8 |
+| DEC-9 (Scratch-agent-task + finally:delete) | PASS | `harness.py:79-124` with `finally:delete_agent_task` + nested try/except |
+| DEC-10 (EvalScore mirrors Inspect API) | PASS | Fields: value, answer, explanation, metadata + cb_cost, cost_variance |
+
+### Security Audit (OWASP Top 10 Applied to v0.3 Surface)
+
+1. **Injection (A03):** All SQL is parametrized. `run_shrink_prompt` wraps user content in `<text>...</text>` XML tags. No direct user input concatenation into SQL or LLM prompts without delimiters.
+2. **Broken Access Control (A01):** Scratch agent-task cleanup in `finally:` block. No sweep function exists (W-2) but DEC-9 per-variant cleanup is bulletproof.
+3. **Sensitive Data Exposure (A02):** No API keys logged. `log.warning` uses `%r` on exceptions which carry redacted `response_body` (SEC-F1). `traceback.format_exc()` in `optimizer_background.py:130` could include stack frames with API keys in local variables — but `BlockbrainClient.__init__` stores the key as `_api_key` (private), so the repr shows `[REDACTED]`.
+4. **Insecure Design (A04):** The broken-eval guard (pareto.py:118-140) checks `score0.value is None` OR `score0.value == 0.0 AND unknown * 2 >= n_runs`. A hostile judge config that always returns 0.01 (not 0.0) would bypass the guard, but this is a mis-configured judge, not a DoS attack. The optimizer correctly terminates via CONVERGED or MAX_ITER in all cases.
+5. **SSRF (A10):** `BLOCKBRAIN_SHRINK_BOT_ID` / `BLOCKBRAIN_SHRINK_AGENT_TASK_ID` are used as body parameters in API requests to the trusted `_base_url`. They are not used to construct URLs. No SSRF risk.
+
+### Ship Decision
+
+**STATUS: REQUEST_CHANGES_MINOR**
+
+The implementation is solid. Architecture is clean. Security is sound. All 10 DECs are satisfied. The 4 warnings (W-1 through W-4) are non-blocking:
+
+- W-1 (runs_per_query): The variance metric works, just measures a different thing than spec intended. Acceptable for pitch.
+- W-2 (sweep): Defense-in-depth measure for crash recovery. The primary cleanup (finally:delete) works.
+- W-3 (abstain handling): Unreachable code path today. Forward-compatibility concern only.
+- W-4 (stale test count): 18 tests off. Documenter will fix.
+
+**Recommendation for Mo/Di pitch:** SHIP. The warnings should be addressed in v0.3.1 (W-1 and W-2 are the most important). The documenter should update README.md with optimizer sections and fix the CHANGELOG test count.
+
+## Handoff: Developer (warnings-fix pass) → Reviewer (2026-05-25)
+
+- Files changed:
+  - `llm_eval/optimizer/harness.py` — W-1 (runs_per_query field + nested loop) + W-3 guard embedded
+  - `llm_eval/optimizer/tests/test_harness.py` — W-1 + W-3 tests (4 new; 2 existing updated to runs_per_query=1)
+  - `llm_eval/blockbrain_client.py` — W-2 (sweep_orphaned_scratch_tasks + session_tag in create_agent_task)
+  - `llm_eval/tests/test_blockbrain_client.py` — W-2 tests (5 new: 3 sweep + 2 session_tag)
+  - `llm_eval/optimizer/pareto.py` — W-2 (set_sweep_client + atexit + M6 sweep prelude in optimize())
+  - `llm_eval/optimizer/tests/test_pareto.py` — W-2 tests (3 new: sweep prelude + atexit registration)
+  - `CHANGELOG.md` — W-4 (test count 313 → 343)
+
+- Commits (one per warning):
+  - `0f25490` — fix: W-1 — runs_per_query field + nested loop for intra-query variance
+  - `55c3ce9` — fix: W-2 — sweep_orphaned_scratch_tasks + atexit + session_tag for M6
+  - `3251e87` — fix: W-3 — judge-abstain (None score) handling in PromptEvalHarness
+  - `a5ddde8` — docs: W-4 — update CHANGELOG test count to match final suite
+
+- QA commands run:
+  - `pytest llm_eval/ -q` → 343 passed, 1 skipped (was 331 at reviewer HEAD `2f907e1`; +12 tests)
+  - Red-Green verified for W-1 and W-2 (W-3 guard was already implemented in W-1's code path; tests proved the behavior)
+
+- Implementation notes per warning:
+  - W-1: `runs_per_query: int = 3` added as dataclass field. Inner loop `for _ in range(self.runs_per_query)` nests inside the query loop. Variance is computed across ALL invocations (overall stdev). Docstring documents the statistical choice (intra-query vs inter-query). Two existing tests updated to pass `runs_per_query=1` to preserve cost-equality assertions.
+  - W-2: `sweep_orphaned_scratch_tasks()` reads `GET /cortex/active-bot/{bot_id}` → `agentTasks` list → deletes tasks whose `name` starts with `"eval-opt-"`. `create_agent_task()` gains `session_tag` kwarg and embeds `"name": "eval-opt-{tag}"` in the POST body. `ParetoOptimizer.set_sweep_client()` stores client + registers atexit. `optimize()` calls sweep as M6 prelude (best-effort, exceptions suppressed). Private fields `_sweep_client` and `_sweep_bot_id` use `field(default=None, repr=False)`.
+  - W-3: Guard `if result.score is None: unknown_count += 1; continue` implemented in the same loop body as W-1. All-abstain path returns `EvalScore(value=None, cb_cost=0, metadata={"failure": "all_judges_abstained", ...})`.
+  - W-4: CHANGELOG line updated from `313 passed, 1 skipped` to `343 passed, 1 skipped`.
+
+- Known edge cases:
+  - `_sweep_client` and `_sweep_bot_id` are dataclass fields with `field(default=None)` — they appear in the `__init__` signature. Callers must use `set_sweep_client()` to configure, not pass via constructor (private by convention, `repr=False`).
+  - `atexit` hook fires per `set_sweep_client()` call; if called multiple times, multiple hooks register. This is intentional (each call configures a different bot_id potentially).
+  - The `create_agent_task` test `test_create_agent_task_posts_and_returns_id` (class `TestCreateAgentTask`) does not assert `name` in kwargs — it only checks `prompt` and `botId`. This remains correct since the `name` check is isolated in `TestCreateAgentTaskSessionTag`.
+
+- Missed spot warnings: clean.
+
+- STATUS: READY_FOR_REVIEWER

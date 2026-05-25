@@ -103,10 +103,11 @@ class ParetoOptimizer:
     shrink_llm: object | None = None        # BlockbrainClient for LLM strategies
     rng_seed: int | None = None
     cancel_event: threading.Event | None = field(default=None)
-    # W-2: M6 sweep support — set via set_sweep_client(), not via constructor
-    # (kept private to avoid polluting the dataclass __init__ signature)
-    _sweep_client: object | None = field(default=None, repr=False)
-    _sweep_bot_id: str | None = field(default=None, repr=False)
+    # W-2: M6 sweep support — set via set_sweep_client(), NOT via constructor.
+    # init=False prevents these from appearing in __init__ (lesson: private dataclass
+    # state should use init=False + setter, not __init__ parameters).
+    _sweep_client: object | None = field(default=None, repr=False, init=False)
+    _sweep_bot_id: str | None = field(default=None, repr=False, init=False)
 
     def set_sweep_client(self, bb_client: object, bot_id: str) -> None:
         """Configure the M6 orphan-sweep client.
