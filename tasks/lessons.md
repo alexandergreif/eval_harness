@@ -215,6 +215,30 @@
 
 **Rule:** After writing an implementation plan, cross-reference EVERY Socratic Gate clarification against the plan's task list. Each clarification must map to at least one `[ ]` task. If a clarification describes behavior (e.g., "the UI has a Stop button") but no task implements it, add a `[BLAST-RADIUS]` task immediately. Treat Socratic Gate output as a requirements checklist, not background context.
 
+## 2026-05-24 — fde-tester V0.3 — DDL CHECK constraints must have a behavioral test, not just DDL inspection
+
+**Pattern:** The developer correctly added `CHECK(mode IN ('prompt', 'tool_desc'))` and `CHECK(created_at GLOB '????-??-??T??:??:??*')` to the `optimization_runs` DDL (DB HIGH-2). Code inspection confirms the constraints exist. However, no test inserts an invalid `mode` or `created_at` value and asserts `sqlite3.IntegrityError`. This leaves the CHECK enforcement untested — SQLite's PRAGMA-level behavior could differ across versions.
+
+**Rule:** For every CHECK constraint added in a migration, write a matching behavioral test that attempts a raw INSERT with an invalid value and asserts `sqlite3.IntegrityError`. Constraints that are only verified by reading DDL can pass silently even if the constraint is malformed (e.g. typo in the GLOB pattern).
+
+## 2026-05-24 — fde-tester V0.3 — Schema migration tests must include row-preservation assertions
+
+**Pattern:** The v3→v4 migration test (`TestSchemaV4Migration`) correctly verifies that the new table exists and has the right columns. But it does NOT insert a row into `eval_results` before migration and verify it is still present afterward. The v2→v3 migration test (`test_v2_to_v3_upgrade_preserves_eval_results`) DOES include this assertion (it is the critical one that caught data-loss issues). The v3→v4 test was written without this pattern.
+
+**Rule:** Every schema migration test must include: (1) schema structure assertions (correct tables + columns), AND (2) a data-preservation assertion — insert at least one representative row BEFORE migration, open the DB with EvalDAO, and assert the row is still retrievable after migration. This is the pattern that proves migration is non-destructive.
+
+## 2026-05-24 — fde-tester V0.3 — Pure helper functions in page files should be extracted and unit-tested
+
+**Pattern:** `_failure_badge(err_kind: str) -> str` in `6_Prompt_Optimizer.py` is a pure function with a lookup table and a fallback. It is embedded in a page file that has 0% test coverage (by design — Streamlit pages cannot be unit-tested easily). As a result, the badge text-label logic is completely unverified.
+
+**Rule:** When a page file contains a pure function (no Streamlit calls, no session_state access), extract it to a shared helper module (e.g. `llm_eval_ui/optimizer_widgets.py` or a new `llm_eval_ui/helpers.py`). This makes it importable and unit-testable without launching Streamlit. Functions embedded in page files inherit the page's un-testability.
+
+## 2026-05-24 — fde-tester V0.3 — Spec R.3/R.4 behavioral gaps: guard code not implemented when tests are not written first
+
+**Pattern:** Phase R.3 (EvalScore.value=None abstention guard in ParetoOptimizer) and Phase R.4 (min-info-density guard in ToolAuditHarness) were specified but neither was implemented nor tested. The test-first discipline would have revealed these gaps immediately: writing a test that sets `harness.evaluate()` to return `(None, cost)` and asserting `EVAL_LIKELY_BROKEN` would fail (no such guard) — forcing the developer to implement it. Without the test, the gap went unnoticed.
+
+**Rule:** For every Phase R spec item that describes a guard/rejection path, write the behavioral test FIRST (Red phase) before marking the item complete. If the test would trivially pass against a stub, the guard is not yet implemented. Do not mark `[x]` on plan items whose guard paths have no corresponding test that would have failed before implementation.
+
 ## 2026-05-24 — fde-planner V0.3 — Spec pseudocode vs plan implementation signatures may intentionally diverge
 
 **Pattern:** The spec's `estimate_cb_cost(model, prompt_text, completion_text)` takes text strings, but the plan's version takes pre-counted token integers `estimate_cb_cost(*, model, prompt_tokens, completion_tokens)` with a separate `count_tokens()` function. This is an intentional improvement (better separation of concerns), not a bug.

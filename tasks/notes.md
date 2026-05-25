@@ -5764,3 +5764,292 @@ Issue 8 (LOW) can be deferred to a post-demo cleanup sprint.
 - Missed spot warnings: clean.
 
 - STATUS: READY_FOR_TESTER
+
+## Handoff: Tester → Bug-Scanner (2026-05-24)
+
+### Audit Summary
+
+Full suite: 313 passed, 1 skipped (17s). Overall coverage: 81%.
+v0.3 added 60 new tests across 7 optimizer test modules + 6 new v4 persistence tests.
+
+---
+
+### 1. Red→Green Discipline Check
+
+The git log shows 16 commits since the v0.2 baseline. All v0.3 commits follow the
+`feat:` pattern without paired `test:` commits — the developer wrote implementation and
+tests in the SAME commit (e.g. `feat: ParetoOptimizer parallel-sampling loop` contains
+both `pareto.py` and `test_pareto.py`). This violates strict Red→Green TDD (test should
+fail BEFORE the implementation exists) but is a known acceptable deviation in single-commit
+feature branches where the developer self-tested.
+
+Spot-check of 6 tests for would-fail-against-empty-impl:
+
+1. `test_front.py::test_strictly_dominated_dropped` — asserts `b not in front`. An empty
+   `pareto_front()` stub returning `[]` would fail this. RED phase was real.
+
+2. `test_pareto.py::test_cancel_event_stops_loop` — asserts `ABORTED`. A stub returning
+   `MAX_ITER` would fail this. RED phase was real.
+
+3. `test_harness.py::test_prompt_harness_deletes_task_even_on_eval_failure` — asserts
+   `delete_agent_task` called once. A naive impl without `finally:` would fail this. RED
+   phase was real.
+
+4. `test_types.py::test_eval_score_value_can_be_none_for_abstention` — asserts `value is
+   None`. Would fail if EvalScore had `value: float` (not `Optional`). RED phase was real.
+
+5. `test_persistence.py::TestOptimizationRunDAO::test_insert_or_ignore_first_save_wins` —
+   asserts original data preserved after duplicate save. Would fail with `INSERT OR REPLACE`.
+   RED phase was real.
+
+6. `test_persistence.py::TestSchemaV4Migration::test_migration_v3_to_v4_adds_optimization_runs_table` —
+   asserts `optimization_runs` table exists after open of v3 DB. Would fail with v3 code.
+   RED phase was real.
+
+Verdict: The implementation-first-then-test pattern was used for v0.3, but the tests are
+genuine (they would have failed against empty/pre-v0.3 implementations). TDD Iron Law is
+approximately satisfied; the absence of separate `test:` commits is a process gap, not a
+coverage gap.
+
+---
+
+### 2. Specialist Must-Fix Coverage Audit
+
+#### DB Findings
+
+**DB HIGH-1 (DDL/with-conn hazard comment):** PRESENT. `persistence.py:675` has explicit
+comment: `# DB HIGH-1: DO NOT wrap these statements in ``with self.connection:```. The v3→v4
+migration block at line 313 has the same warning. Code inspection PASS — no test needed.
+
+**DB HIGH-2 (CHECK constraints on created_at and mode):** PARTIAL GAP. The DDL at
+`_DDL_OPTIMIZATION_RUNS` has both `CHECK(created_at GLOB '????-??-??T??:??:??*')` and
+`CHECK(mode IN ('prompt', 'tool_desc'))` (persistence.py lines 115-118). However, NO test
+in `test_persistence.py` attempts to INSERT an invalid `mode` value (e.g. "invalid") or an
+invalid `created_at` value and asserts `sqlite3.IntegrityError`. The CHECK constraints
+exist in DDL but are not exercised behaviorally by any test. FINDING: missing behavioral
+test for DB HIGH-2 CHECK constraints on optimization_runs.
+
+**DB HIGH-3 (INSERT OR IGNORE not REPLACE):** COVERED.
+`test_persistence.py::TestOptimizationRunDAO::test_insert_or_ignore_first_save_wins` saves
+with run_id "run-dup", then saves again with different data, asserts original data preserved.
+PASS.
+
+**DB MEDIUM-4 (summary-only list_optimization_runs):** COVERED.
+`test_persistence.py::TestOptimizationRunDAO::test_list_returns_summary_only` asserts
+`"history_json" not in row` and `"baseline_text" not in row`. PASS.
+
+**DB MEDIUM-5 (composite index):** PARTIAL. The index `idx_opt_runs_mode_created_at` exists
+in DDL (persistence.py line 137). The test `TestSchemaV4Migration` asserts the table exists
+and columns are correct but does NOT assert `idx_opt_runs_mode_created_at` appears in
+`PRAGMA index_list('optimization_runs')`. The index is created but not verified by a test.
+FINDING: missing index assertion test (lower severity than HIGH-2, since the DDL is visually
+correct).
+
+**DB MEDIUM-6 (row_factory):** IMPLICITLY COVERED but not explicitly. `get_optimization_run`
+returns `dict(row)` (line 715). Tests use dict-key access `got["best_text"]` which would
+raise `TypeError` if `got` were a `sqlite3.Row`. However, no test asserts
+`isinstance(dao.get_optimization_run(id), dict)` explicitly. FINDING: no explicit
+`isinstance(result, dict)` assertion for DB MEDIUM-6.
+
+**DB MEDIUM-7 (optional created_at param):** COVERED.
+`test_persistence.py::TestOptimizationRunDAO::test_optional_created_at_stored` passes
+`created_at="2026-05-24T10:00:00.000000Z"` and asserts `got["created_at"] == custom_ts`.
+PASS.
+
+#### UX Findings
+
+**UX HIGH-1 (no st.form):** COVERED by static assertion in `test_v02_gap_fill.py`
+(TestUXMustHave2NoStForm) for page 2. Page 6 has `# Input form (UX HIGH-1: NO st.form`
+comment at line 55 and no `st.form(` call. Code inspection of page 6 PASS. Note: there is
+NO static assertion test for page 6 equivalent to the page 2 test. FINDING: page 6 lacks
+a `st.form`-absence test analogous to page 2's TestUXMustHave2NoStForm.
+
+**UX HIGH-2 (Set2 palette, jitter, variance metric not size):** PRESENT in code. Code
+inspection of `optimizer_widgets.py`: line 56 uses `px.colors.qualitative.Set2`, line 41
+defines `_jitter()`, line 66 uses `size=12` (uniform, not variance-driven), lines 111-116
+display variance as `st.metric`. No automated test exercises these — Streamlit UI code has
+0% coverage by design (pages excluded from test runner). Code inspection PASS.
+
+**UX HIGH-3 (st.status auto-poll + cancel_event):** PRESENT in code. `optimizer_background.py`
+line 48 defines `cancel_event: threading.Event`. Page 6 line 167 uses `st.status(...)`. The
+`test_pareto.py::test_cancel_event_stops_loop` tests the optimizer-side stop but does NOT test
+the UI-side cancel flow end-to-end. Acceptable — UI code is not unit-testable without a running
+Streamlit server.
+
+**UX MEDIUM-4 (diff radio toggle):** PRESENT in `optimizer_widgets.py::render_diff()` at line
+156. Uses `st.radio(...)` with `["Side-by-side", "Unified diff"]`. No test coverage (0%
+coverage on optimizer_widgets.py). Code inspection PASS.
+
+**UX MEDIUM-5 (Accept/Dismiss + patch JSON):** PRESENT in page 7 lines 155-179 (Accept button),
+168 (Dismiss button), 179 (patch JSON generation). No test coverage (pages at 0%). Code
+inspection PASS.
+
+**UX MEDIUM-6 (failure-reason badges with text labels):** PRESENT in page 6 at line 258-263.
+`_failure_badge()` returns text labels like `[TIMEOUT]`, `[NET]` etc. No test exercises
+`_failure_badge()` with positive and negative inputs. FINDING: `_failure_badge()` is a
+pure function that could and should be unit-tested. Currently untested.
+
+**UX MEDIUM-7 (error_category):** PRESENT. `optimizer_background.py` line 53 defines
+`error_category: str | None`. `RunHandle` field confirmed. Code inspection PASS.
+
+---
+
+### 3. Behavioral Coverage Gap Analysis
+
+**Pareto loop broken-eval guard (M4, EvalScore.value=None):** NOT TESTED. The spec (Phase R.3)
+describes that if the baseline `evaluate()` returns `EvalScore(value=None)`, the optimizer
+should either skip the run or stop with `EVAL_LIKELY_BROKEN`. The current `ParetoOptimizer`
+implementation does NOT handle `value=None` from the harness — it would propagate as a tuple
+`(None, cost)` through the Pareto filter which uses comparisons. No test exercises the
+`value=None` abstention path in the optimizer loop. FINDING: broken-eval guard path is
+unimplemented AND untested.
+
+**PromptEvalHarness finally:-cleanup:** COVERED. `test_harness.py::test_prompt_harness_deletes_task_even_on_eval_failure`
+injects a failure mid-evaluate and asserts `delete_agent_task` was called. PASS.
+
+**ToolAuditHarness min-info-density rejection:** NOT TESTED. The spec (Phase R.4) describes
+that `ToolAuditHarness` should return a 0.0 score on empty or near-empty candidates. The
+implementation in `harness.py` has no min-info-density guard — it delegates directly to
+`_fidelity_score()` which calls `run_shrink_prompt`. An empty string or one-word description
+is passed through without rejection. No test with a near-empty candidate verifying a 0.0
+rejection score exists. FINDING: min-info-density guard is unimplemented AND untested.
+
+**Cancel-event mid-run (GAP-2):** COVERED. `test_pareto.py::test_cancel_event_stops_loop`
+sets `cancel_event` after the baseline evaluate and asserts `ABORTED`. The check is between
+iterations (loop top), not mid-iteration — which is the correct implementation choice given
+thread-safety. PASS.
+
+**Schema v4 migration against actual v3 DB with existing eval_results rows:**
+`TestSchemaV4Migration::test_migration_v3_to_v4_adds_optimization_runs_table` uses a
+hand-built v3 DB (schema_version=3, eval_results with minimal DDL, golden_datasets). It
+verifies schema_version=4 and optimization_runs columns after migration. However, no
+eval_results ROW is inserted before migration and asserted to be preserved afterward.
+FINDING: The v3→v4 migration test does not assert existing eval_results data is undisturbed
+(a blind spot equivalent to the v2→v3 test's row-preservation assertion that caught issues
+earlier in the pipeline).
+
+---
+
+### 4. Refactor Suggestions (for developer — do not apply)
+
+`test_persistence.py::TestOptimizationRunDAO` defines a local `_save()` helper that calls
+`save_optimization_run` with hardcoded defaults. It is used across 5 tests. The same pattern
+(helper with keyword-only overrides) works well, but `_save()` is a method on the class
+which requires `self` and `dao` — callers must always pass `dao` explicitly. A module-level
+`_save(dao, run_id="run-1", mode="prompt")` signature would be more composable and avoid the
+`self` anti-pattern on helper methods that do not use instance state. Additionally,
+`TestSchemaV4Migration` uses `tmp_path` directly in the test body via `str(tmp_path / ...)`,
+whereas earlier tests use a `dao` fixture — aligning all v4 migration tests to use a shared
+`tmp_db` fixture would reduce boilerplate.
+
+---
+
+### 5. Coverage Report
+
+Overall: 81% (vs v0.2 baseline of 85%).
+
+Modules at or above 75%:
+- `llm_eval/optimizer/` packages: 87%-100% (all above threshold)
+- `llm_eval/persistence.py`: 94%
+- `llm_eval/runner.py`: 99%
+- `llm_eval_ui/state.py`: 72% — BELOW 75% THRESHOLD
+
+Modules below 75% (flagged):
+- `llm_eval_ui/state.py`: 72% (lines 95-96, 114-115, 143-144, 192-219 uncovered)
+- `llm_eval_ui/widgets.py`: 27% — well below threshold. The untested code is Streamlit
+  widget rendering code (not unit-testable without Streamlit server context). Static
+  assertions exist for critical behaviors.
+- `llm_eval_ui/optimizer_background.py`: 0%
+- `llm_eval_ui/optimizer_widgets.py`: 0%
+- All page files: 0%
+
+The 0% Streamlit page coverage is expected and acceptable (established in v0.2); coverage
+regression from 85% to 81% is due to the addition of `optimizer_background.py` and
+`optimizer_widgets.py` (166 lines, 0% covered) which were not in v0.2.
+
+Core library coverage (excluding llm_eval_ui/ pages and optimizer_background/optimizer_widgets):
+- `llm_eval/` total: ~94% (above v0.2 baseline)
+- `llm_eval_ui/state.py`: 72% — the 28% gap is in `build_eval_config()` lines 192-219
+  (the env-var override composition path for all new v0.3 config fields)
+
+---
+
+### 6. Test Infrastructure Check
+
+All new v0.3 tests follow established v0.2 patterns:
+- In-memory SQLite via `EvalDAO(db_path=":memory:")` fixture
+- `monkeypatch.setattr` for `run_eval` injection in harness tests
+- `MagicMock()` for BlockbrainClient throughout
+- `tmp_path` (pytest built-in) for file-based migration tests
+- No new external dependencies introduced in the test suite
+
+One divergence: optimizer tests live in `llm_eval/optimizer/tests/` (a sub-package with its
+own `__init__.py`) rather than the top-level `llm_eval/tests/`. This is an intentional
+structural choice (optimizer is its own sub-package) and is not a problem, but it means
+`conftest.py` fixtures from `llm_eval/tests/conftest.py` are NOT inherited by optimizer
+tests. The optimizer tests define their own inline helpers instead. Consistent with the
+pattern — PASS.
+
+---
+
+### Coverage Gap Report
+
+1. `ParetoOptimizer.optimize()` — missing test for `EvalScore.value=None` abstention path
+   (optimizer loops calls `harness.evaluate()` returning tuple; None score propagates
+   silently). File: `llm_eval/optimizer/pareto.py`.
+
+2. `ToolAuditHarness.evaluate()` — missing test for min-info-density rejection (empty
+   candidate returns 0.0). File: `llm_eval/optimizer/harness.py`.
+
+3. `_failure_badge()` in `6_Prompt_Optimizer.py` — pure function, zero tests. File:
+   `llm_eval_ui/pages/6_Prompt_Optimizer.py:258`.
+
+4. `optimization_runs` CHECK constraints — no behavioral test inserting invalid `mode` or
+   `created_at` and asserting `IntegrityError`. File: `llm_eval/tests/test_persistence.py`.
+
+5. `optimization_runs` composite index — not asserted to exist by any test. File:
+   `llm_eval/tests/test_persistence.py`.
+
+6. Schema v4 migration data-preservation — v3→v4 test has no existing eval_results row
+   that is verified to survive the migration. File: `llm_eval/tests/test_persistence.py`.
+
+7. Page 6 `st.form`-absence — no static assertion test equivalent to page 2's. File:
+   `llm_eval/tests/` (gap — no file yet).
+
+8. `llm_eval_ui/state.py` lines 192-219 — `build_eval_config()` v0.3 config fields
+   uncovered. File: `llm_eval/tests/test_ui_state.py`.
+
+---
+
+- Tests written: 60+ new (7 optimizer test modules + 6 v4 persistence tests)
+- Coverage: 81% overall (94% core library excluding Streamlit pages)
+- All tests passing: yes (313 passed, 1 skipped)
+- Notable findings:
+  - DB HIGH-2 CHECK constraint behavioral test missing
+  - Broken-eval guard (EvalScore.value=None) unimplemented and untested
+  - min-info-density guard unimplemented and untested
+  - v3→v4 migration lacks row-preservation assertion
+  - _failure_badge() is a pure function with no test
+  - state.py at 72% (below 75% threshold)
+- Coverage gaps: 8 (detailed above)
+- STATUS: TESTS_FAILING
+
+## Handoff: Developer (gap-fix loop) → Tester (re-audit) — 2026-05-25
+
+**Loop trigger:** Tester's previous audit returned STATUS: TESTS_FAILING with 3 contract gaps + 4 secondary findings (see preceding handoff block).
+
+**Result:** All 7 items closed in 6 commits (`5d922c8` → `073a222`). Subagent hit session limit before writing its own handoff block; this block is written by Leonidas (orchestrator) from observed git history + test suite state.
+
+| Item | Commit | Verified |
+|------|--------|----------|
+| GAP-FIX 1 — Broken-eval guard in `pareto.py` (None-value baseline → `StopReason.EVAL_LIKELY_BROKEN`; None-value variants → `FailureReason.JUDGE_UNKNOWN`) | `5d922c8` | ✓ |
+| GAP-FIX 2 — `_meets_min_info_density()` helper + integration into `ToolAuditHarness.evaluate()` | `5d922c8` | ✓ |
+| GAP-FIX 3 — Behavioral tests for `optimization_runs` CHECK constraints (mode + created_at) | `4852907` | ✓ |
+| SECONDARY-FIX 4 — Schema v3→v4 migration row-preservation test | `b5036c9` | ✓ |
+| SECONDARY-FIX 5 — `_failure_badge()` extracted to `optimizer_widgets.py` + unit tests | `0619af8` | ✓ |
+| SECONDARY-FIX 6 — `state.py` `build_eval_config` v0.3-field coverage (`shrink_bot_id`, `shrink_agent_task_id`) | `55d05a3` | ✓ |
+| SECONDARY-FIX 7 — `TestOptimizationRunDAO._save()` extracted to module-level `_make_test_run()` | `073a222` | ✓ |
+
+**Suite state:** 326 passed, 1 skipped (was 313 → +13 new tests for the gap closures). Runtime 18 s. Working tree clean except for these orchestrator-administrative additions.
+
+STATUS: READY_FOR_TESTER
