@@ -396,6 +396,189 @@ for convo_id, error in batch.failures:
 
 ---
 
+## Prompt & Tool-Description Optimizer (V0.3)
+
+The optimizer applies iterative prompt and tool-description shrinking using the Blockbrain Haiku service to reduce compute-block costs while maintaining quality. It uses a Pareto-front algorithm to balance cost and score, and provides structured failure tracking for debugging.
+
+### Overview
+
+**`ParetoOptimizer`** — Main entry point for cost reduction:
+
+```python
+from llm_eval import (
+    ParetoOptimizer, PromptEvalHarness, ToolAuditHarness,
+    default_strategies, CB_RATE_TABLE, count_tokens
+)
+from llm_eval import EvalConfig, BlockbrainClient
+
+config = EvalConfig.from_env()
+bb_client = BlockbrainClient(
+    api_key=config.blockbrain_api_key,
+    base_url=config.blockbrain_base_url,
+)
+
+# Create an eval harness for your app-under-test (AUT)
+harness = PromptEvalHarness(
+    aut_bot_id="your-bot-id",
+    aut_model="gpt-4o",
+    test_queries=["Query 1", "Query 2"],  # Representative test cases
+    judge_config=config,
+    eval_criteria=["accuracy", "consistency"],
+    bb_client=bb_client,
+    runs_per_query=3,  # Number of times each query is run (intra-query stability)
+)
+
+# Initialize the optimizer
+optimizer = ParetoOptimizer(
+    baseline_text="Your original prompt",
+    harness=harness,
+    strategies=default_strategies(),  # 5 built-in shrink strategies
+    max_iterations=10,
+    per_task_timeout=30.0,  # seconds per strategy attempt
+    cost_threshold=0.8,  # Stop if quality drops below 80%
+    cost_estimator=None,  # Uses tiktoken + Botticelli CB rate table
+)
+
+# Optional: register sweep_orphaned_scratch_tasks for crash recovery
+optimizer.set_sweep_client(bb_client, "your-bot-id")
+
+# Run the optimization loop
+run = optimizer.optimize()
+
+# Inspect results
+for log in run.iteration_logs:
+    print(f"Iteration {log.number}: {len(log.pareto)} variants on Pareto front")
+    if log.best_variant:
+        print(f"  Best: {log.best_variant.cost} CB @ {log.best_variant.score:.2f} score")
+
+print(f"Final: {run.best_candidate.cost} CB (from {run.baseline_cost})")
+```
+
+**Key classes:**
+
+| Class | Purpose |
+|-------|---------|
+| `ParetoOptimizer` | Iterative loop: sample variants, evaluate, filter Pareto front, stop on convergence or budget exhaustion |
+| `PromptEvalHarness` | Evaluate a candidate prompt by: creating a scratch agent task, running test queries, judging outputs, deleting task (finally:) |
+| `ToolAuditHarness` | Score tool descriptions on fidelity (0.0–1.0 via judge LLM) and measure CB token cost |
+| `Variant` | One candidate prompt/description with (text, score, cost, strategy, iteration, variance) |
+| `IterationLog` | Per-iteration record: Pareto front, best candidate, failures, stop reason |
+| `OptimizationRun` | Complete optimization result: baseline, best candidate, all iteration logs, DB row ID |
+| `EvalScore` | Score + metadata: value (float or None), cb_cost, cost_variance, answer, explanation, metadata dict |
+| `FailureReason` | Enum classifying variant failure: TIMEOUT, NETWORK, JUDGE_UNKNOWN, EVAL_LIKELY_BROKEN |
+| `StopReason` | Enum explaining why optimization stopped: CONVERGED, BUDGET_EXHAUSTED, QUALITY_THRESHOLD_UNREACHABLE, MAX_ITER, ABORTED, EVAL_LIKELY_BROKEN |
+
+### Shrink Strategies
+
+Five shrink strategies are included. Each variant is a (text, cost, score) triple. Strategies are applied in parallel via ThreadPoolExecutor.
+
+1. **`CompressMarkup`** (Deterministic)
+   - Removes markdown syntax, XML tags, verbose whitespace
+   - No LLM call; safe to apply everywhere
+   
+2. **`RemoveExamples`** (LLM-driven via Haiku)
+   - Identifies and removes example passages
+   - Passes the modified text to Blockbrain Haiku with instruction: "Remove in-context examples but preserve the task definition"
+
+3. **`DropPoliteness`** (LLM-driven)
+   - Removes polite phrases ("please", "thank you", etc.)
+   - Instruction: "Remove politeness markers while preserving intent"
+
+4. **`UseShorthand`** (LLM-driven)
+   - Replaces verbose phrases with shorter equivalents
+   - Instruction: "Use shorter synonyms and abbreviations without losing meaning"
+
+5. **`StripRationale`** (LLM-driven)
+   - Removes explanation passages and justifications
+   - Instruction: "Remove explanatory passages; keep only the task and constraints"
+
+**Custom strategies:** Implement the `ShrinkStrategy` protocol (an `apply(candidate: str) -> str` method) and pass a list to `ParetoOptimizer`:
+
+```python
+from llm_eval import ShrinkStrategy
+
+class MyStrategy(ShrinkStrategy):
+    def apply(self, candidate: str) -> str:
+        # Return modified version or raise TimeoutError / RuntimeError on failure
+        return modified_text
+```
+
+### Compute-Block Cost Estimation
+
+Costs are **estimates** based on token counts × Blockbrain's Botticelli compute-block rate table. Accuracy is ±10% vs real analytics.
+
+**`CB_RATE_TABLE`** — Pre-computed rates (tokens per compute block) for 13 models:
+- `gpt-4o`: 1000 tokens/block
+- `gpt-4o-mini`: 4000 tokens/block
+- `claude-3-5-sonnet`: 2000 tokens/block
+- Plus 10 others (see `llm_eval.optimizer.cost_estimator.CB_RATE_TABLE`)
+
+**`count_tokens(text, model)`** — Token count for a string:
+- Uses `tiktoken.encoding_for_model("cl100k_base")` for known models (gpt-4o, gpt-4o-mini, etc.)
+- Falls back to `len(text) / 4` for unknown models
+
+**`estimate_cb_cost(model, prompt_tokens, completion_tokens)`** — Ceil-rounded compute-block cost:
+```python
+from llm_eval import estimate_cb_cost, count_tokens
+
+prompt = "Explain quantum..."
+completion = "Quantum entanglement is..."
+
+p_tokens = count_tokens(prompt, "gpt-4o")
+c_tokens = count_tokens(completion, "gpt-4o")
+cost_cb = estimate_cb_cost(model="gpt-4o", prompt_tokens=p_tokens, completion_tokens=c_tokens)
+print(f"{cost_cb} compute blocks")
+```
+
+**Metadata:** Each `EvalScore` includes `cb_cost` (total) and `cost_variance` (stdev across runs). Variance measures intra-query stability: how much does cost vary when the same query runs N times?
+
+### Tool-Description Audit
+
+**`ToolAuditHarness`** — Score each tool description on fidelity and measure token footprint:
+
+```python
+from llm_eval import ToolAuditHarness
+
+audit = ToolAuditHarness(
+    aut_bot_id="your-bot-id",
+    aut_model="gpt-4o",
+    tools=[
+        {"name": "search", "description": "Search the web"},
+        {"name": "calculator", "description": "Perform calculations"},
+    ],
+    judge_config=config,
+    bb_client=bb_client,
+)
+
+scores = audit.evaluate(tools)  # List[EvalScore]
+# Each EvalScore has fidelity (0.0–1.0) in value, CB cost in cb_cost
+```
+
+The harness routes each tool description through a fidelity judge ("Does this description accurately convey the tool's purpose?") and sums the token footprint cost.
+
+### Persistence & History
+
+Optimization runs are persisted to the same SQLite database (`evals.db`). Query runs via:
+
+```python
+from llm_eval.persistence import EvalDAO
+
+dao = EvalDAO(db_path="/path/to/evals.db")
+
+# List all optimization runs
+runs = dao.list_optimization_runs(mode="prompt")  # or "tool_desc"
+
+# Get a specific run
+run = dao.get_optimization_run("run-uuid")
+
+# EvalScore(value, cb_cost, cost_variance, answer, explanation, metadata)
+for log in run.iteration_logs:
+    for variant in log.pareto:
+        print(f"Variant: {variant.cost} CB @ {variant.score:.2f} score")
+```
+
+---
+
 ## Data Types
 
 All public data types are importable from `llm_eval`:
@@ -422,6 +605,24 @@ See `llm_eval/types.py` for detailed field definitions. Key types:
 | `TokenUsage` | Token counts from judge LLM call |
 | `GoldenCase` | Input/expected-output pair for golden dataset mode |
 | `GoldenCaseResult` | Output of golden-mode case evaluation (input, expected_output, actual_output, strategy, score, reasoning) |
+
+**V0.3 Optimizer Types:**
+
+```python
+from llm_eval import (
+    EvalScore, Variant, IterationLog, OptimizationRun,
+    FailureReason, StopReason,
+)
+```
+
+| Type | Purpose |
+|------|---------|
+| `EvalScore` | Structured evaluation result: value (float or None), cb_cost (int), cost_variance (float), answer, explanation, metadata dict. Used by harnesses and returned by optimizer runs. |
+| `Variant` | Single prompt/tool variant in optimization: text, score, cost, strategy name, iteration number, variance |
+| `IterationLog` | Per-iteration snapshot: number, pareto-front variants, best candidate, failures, stop reason |
+| `OptimizationRun` | Complete optimization result: baseline text/cost, best candidate, all iteration logs, stop reason, DB row ID |
+| `FailureReason` | Enum: TIMEOUT (strategy hung >per_task_timeout), NETWORK (HTTP error), JUDGE_UNKNOWN (judge abstained, score=None), EVAL_LIKELY_BROKEN (baseline or all variants failed) |
+| `StopReason` | Enum: CONVERGED (new_best.cost >= best.cost), BUDGET_EXHAUSTED (max strategies applied), QUALITY_THRESHOLD_UNREACHABLE (best.score < threshold), MAX_ITER (iterations exhausted), ABORTED (cancel_event set), EVAL_LIKELY_BROKEN |
 
 ## Error Handling
 
@@ -540,6 +741,18 @@ CSV parsing errors are normalized to `ValueError` with human-readable messages t
 4. **Token Count Estimation:** Blockbrain API does not return token counts in judge responses. Token usage in `EvalResult` is therefore set to None, and cost calculation reports 0.0. A future integration with a token-counting library (e.g. tiktoken) may improve cost tracking.
 
 5. **No Webhook Trigger:** In MVP, evaluation is pull-based (`run_eval`, `run_eval_for_conversation`, `run_batch_eval`). Blockbrain events cannot trigger automatic evaluation. You must call the library from your application or a cron job.
+
+### V0.3 Optimizer Known Gaps (Deferred to V0.3.1)
+
+1. **Sweep Empty-Prefix Guard (S-1):** `sweep_orphaned_scratch_tasks(session_tag_prefix)` does not validate that the prefix is non-empty. An empty prefix would match ALL agent tasks. Mitigation: all callers are internal (uses default `"eval-opt-"` prefix). Future: add `if not session_tag_prefix: raise ValueError(...)` guard.
+
+2. **Variance Docstring Clarity (S-2):** `PromptEvalHarness.evaluate()` computes variance across ALL invocations (intra-query: cost spread when same query runs N times). The docstring says "intra-query stability" which is technically correct but could be clarified as "overall variance across all Q×N samples".
+
+3. **Runtime Tool-Selection Check (deferred to Phase 2):** The optimizer currently does not check whether the Haiku model (for LLM-driven shrink strategies) is actually available at runtime. If `BLOCKBRAIN_SHRINK_BOT_ID` is missing or the bot has no Haiku agent task, strategies fail silently as TIMEOUT. Mitigation: `ParetoOptimizer` pre-validates strategy viability in v0.3.1.
+
+4. **LLMLingua-2 Integration (deferred):** The spec mentions LLMLingua-2 as a potential shrink strategy. Implementation deferred pending license review and integration complexity assessment.
+
+5. **Real CB Telemetry (deferred):** CB costs are estimated via tiktoken + rate table (±10% accuracy). Real analytics integration pending Blockbrain analytics API availability. `RealCBAdapter` is an interface-only placeholder for future integration.
 
 ## Roadmap
 

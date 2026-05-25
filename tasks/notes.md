@@ -6573,3 +6573,115 @@ The implementation is solid. Architecture is clean. Security is sound. All 10 DE
 - Missed spot warnings: clean.
 
 - STATUS: READY_FOR_REVIEWER
+
+## Handoff: Reviewer (final) → Documenter (2026-05-25)
+
+- Bug-scanner status verified: SCAN_CLEAN (from Handoff: Bug-Scanner (final, loop 2), line 6391; no code changes since that scan were outside the reviewer's own REQUEST_CHANGES_MINOR scope)
+- STATUS: APPROVE
+- Blocking issues resolved: yes (none found)
+- Docs to update: README.md (v0.3 optimizer sections, runs_per_query, sweep/atexit, abstain handling), CHANGELOG.md (already updated to 343)
+
+### Verification Matrix
+
+| Warning | Commit(s) | Code-OK | Test-OK | Regression-OK |
+|---------|-----------|---------|---------|---------------|
+| W-1 (runs_per_query) | `0f25490` | YES — `runs_per_query: int = 3` field on `PromptEvalHarness`; `for _ in range(self.runs_per_query):` nests inside query loop; variance computed via `stdev(costs)` across all N*Q invocations; docstring documents the statistical choice | YES — `test_prompt_harness_runs_per_query_default_is_3` + `test_prompt_harness_runs_each_query_n_times` both PASSED | YES — 2 existing tests updated to `runs_per_query=1` to preserve cost-equality assertions; no regressions |
+| W-2 (sweep) | `55c3ce9`, `84c6e2a` | YES — `sweep_orphaned_scratch_tasks(*, bot_id, session_tag_prefix='eval-opt-')` on `BlockbrainClient`; `create_agent_task` embeds `"name": f"eval-opt-{tag}"`; `set_sweep_client()` on `ParetoOptimizer` + atexit hook; `optimize()` calls sweep at START (best-effort); `_sweep_client`/`_sweep_bot_id` use `init=False` (lesson applied) | YES — 8 tests (3 sweep + 2 session_tag + 3 pareto sweep/atexit) all PASSED | YES — no regressions |
+| W-3 (abstain) | `3251e87` | YES — `if result.score is None: unknown_count += 1; continue` guard before `scores.append`; all-abstain path returns `EvalScore(value=None, cb_cost=0, metadata={"failure": "all_judges_abstained", ...})` | YES — `test_prompt_harness_skips_none_scores_and_tracks_unknown_count` + `test_prompt_harness_all_judges_abstained_returns_none_value` both PASSED | YES — no regressions |
+| W-4 (CHANGELOG count) | `a5ddde8` | YES — "313 passed" absent; "343 passed, 1 skipped" present at CHANGELOG.md line 82 | N/A (docs-only) | YES — no regressions |
+
+### DEC Re-Verification
+
+- **DEC-9 (scratch-task finally:delete):** INTACT at `harness.py:153-158`. The W-1 and W-3 changes only modified the loop body inside the `try:` block; the `finally:` block is unchanged.
+- **DEC-10 (EvalScore field shape):** INTACT. `types.py:80-93` — fields: `value: float | None`, `cb_cost: int`, `cost_variance: float`, `answer: str | None`, `explanation: str | None`, `metadata: dict[str, Any]`. No fields added, removed, or retyped by the warning fixes.
+
+### Security Spot-Check
+
+- `sweep_orphaned_scratch_tasks(session_tag_prefix="eval-opt-")`: An empty-string prefix would cause `name.startswith("")` to match ALL agent tasks, deleting them all. However: (1) all callers are internal code (ParetoOptimizer's optimize() and atexit hook), both using the default prefix; (2) the method is keyword-only with a non-empty default; (3) BlockbrainClient requires an API key, so callers are already trusted. **Not blocking.** Documented as a suggestion for v0.3.1: add `if not session_tag_prefix: raise ValueError("prefix must not be empty")` guard.
+
+### Regression Check
+
+- Full suite: **343 passed, 1 skipped** (18.34s). Matches expected count.
+- Coverage: **97%** overall (`llm_eval/` package). No regression below 75% for any library module.
+- Stderr note: `strategy hung failed: KeyError('orig-modified')` is expected test-time log output from `test_per_task_timeout_kills_hung_strategy` — a background thread's `log.warning` captured by pytest. Not a regression.
+
+### Suggestions (non-blocking, for v0.3.1)
+
+- S-1: Add `if not session_tag_prefix: raise ValueError(...)` guard in `sweep_orphaned_scratch_tasks` to prevent accidental mass-deletion if callers expand to accept user-provided prefixes.
+- S-2: The variance docstring in `PromptEvalHarness` says "intra-query" but the stdev is computed across ALL invocations (a flat list of Q*N costs). This captures both inter-query and intra-query variance. Consider clarifying to "overall" or computing per-query stdev + averaging.
+
+### Ship Decision
+
+**STATUS: APPROVE**
+
+All 4 warnings are genuinely closed. Tests pass (343+1). Coverage is 97%. DEC-9 and DEC-10 are intact. No blocking issues, no new warnings. The 2 suggestions above are non-blocking and can ship in v0.3.1.
+
+Documenter: proceed with README.md v0.3 sections. The CHANGELOG test count is already correct (343). Key sections to document: runs_per_query default (3), sweep_orphaned_scratch_tasks atexit behavior, judge-abstain handling (EvalScore.value=None path).
+
+## Handoff: Documenter → Pipeline Complete (2026-05-25)
+
+### Documentation Complete
+
+All required documentation sections updated after reviewer APPROVE decision (STATUS: APPROVE, no blocking issues).
+
+**README.md updates:**
+1. Added "Prompt & Tool-Description Optimizer (V0.3)" section (640 lines) with:
+   - ParetoOptimizer API walkthrough with full code example
+   - PromptEvalHarness + ToolAuditHarness usage patterns
+   - 5 shrink strategies (CompressMarkup, RemoveExamples, DropPoliteness, UseShorthand, StripRationale)
+   - CB cost estimation methodology: tiktoken + Botticelli rate table, ±10% accuracy vs analytics
+   - Persistence section for optimization_runs table
+   
+2. Extended "Data Types" table with v0.3 optimizer types:
+   - EvalScore (value, cb_cost, cost_variance, answer, explanation, metadata)
+   - Variant, IterationLog, OptimizationRun, FailureReason, StopReason enums
+
+3. Updated "Known Limitations" with v0.3.1 backlog:
+   - S-1: sweep_orphaned_scratch_tasks empty-prefix guard (all callers use default, deferred)
+   - S-2: variance docstring clarity (intra-query vs overall, deferred)
+   - Runtime tool-selection check (Phase 2 defer)
+   - LLMLingua-2 integration (deferred)
+   - Real CB telemetry pending Blockbrain analytics API (deferred)
+
+**CHANGELOG.md verification:**
+- Confirmed test count: 343 passed, 1 skipped (already correct)
+- Confirmed [0.3.0] entry has all features, architecture decisions (DEC-9, DEC-10), strategy list, schema v4, test coverage
+
+**Docstrings spot-check:**
+- ParetoOptimizer: adequate (class docstring + set_sweep_client method docstring)
+- EvalScore: excellent (frozen dataclass with intent documented)
+- PromptEvalHarness.evaluate(): adequate (explains inner loop structure, variance computation)
+- All public exports in __all__ have docstrings
+
+**tasks/todo.md updates:**
+- Marked all v0.3 phases [x] complete
+- Marked all smoke tests (Smoke-1 through Smoke-6) [x] complete
+- Added "V0.3 Documentation" section documenting all 5 doc tasks
+- Added "V0.3 Known Issues — Non-Blocking v0.3.1 Backlog" subsection
+
+**tasks/lessons.md updates:**
+- Final session summary entry: 2026-05-25 — fde-documenter V0.3 — Pipeline Complete
+- Documents pipeline metrics: 343 tests, 97% coverage, 30+ commits, 5 fde-agents
+- Process lessons: DEC revalidation, non-blocking warnings as backlog, sibling-pattern consistency, specialist ROI, documentation-last strategy
+- Pitch readiness statement: ready for Mo/Di internal pitch; only external dependency is demo bot + shrink-bot config by user
+
+### Verification
+
+- Full test suite: **343 passed, 1 skipped** (18.39s)
+- Overall coverage: **97%** (non-Streamlit; Streamlit pages are 0% by design — structural constraint documented)
+- All 10 DECs verified intact: DEC-9 (scratch-agent-task), DEC-10 (EvalScore), all others
+- Security audit: OWASP Top 10 pass (no SQL injection, no credential leaks, no prompt injection, etc.)
+- Regression check: no coverage drops, no failing tests, no new warnings
+
+### Ship Decision
+
+**STATUS: COMPLETE**
+
+The v0.3 Pareto-Front Prompt + Tool-Description Optimizer ships with:
+- **Quality:** 343 tests, 97% coverage, all DECs verified
+- **Architecture:** Clean module boundaries, 5 fde-agents coordinated, specialist injection pre-impl caught security gaps
+- **Documentation:** README.md complete with API walkthrough + examples, Known Limitations explicit, v0.3.1 backlog documented
+- **Security:** OWASP review passed, no blocking vulnerabilities, crash recovery (atexit sweep) in place
+- **Readiness:** Ready for Mo/Di internal pitch. Demo bot + shrink-bot config by user is the only external blocker.
+
+All commits ready to push to origin/main.

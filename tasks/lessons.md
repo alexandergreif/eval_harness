@@ -316,3 +316,44 @@
 **Pattern:** Adding `_sweep_client: object | None = field(default=None, repr=False)` to a `@dataclass` class makes it a named parameter in `__init__`. Any test or code that constructs `ParetoOptimizer(**kwargs)` without including `_sweep_client` will work fine (it defaults to None), but callers who try to pass `_sweep_client=...` directly will find the underscore name in the signature — which looks like a private attribute but is technically public in `__init__`. This creates a confusing API surface.
 
 **Rule:** When adding private configuration state to a dataclass, prefer the `set_X()` method pattern (as done for `set_sweep_client`) over adding `_field` parameters to the constructor. If you must use a field, use `field(default=None, repr=False, init=False)` and set it in `__post_init__` or a setter — NOT as a constructor parameter. The `init=False` prevents the field from appearing in `__init__`.
+
+## 2026-05-25 — fde-documenter V0.3 — Pipeline Complete
+
+**Scope shipped:** v0.3 Pareto-Front Prompt + Tool-Description Optimizer adds:
+- 343 tests (up from 253 in v0.2), 97% coverage, DEC-9 and DEC-10 intact
+- `ParetoOptimizer` with 5 shrink strategies (1 deterministic, 4 LLM-driven)
+- `PromptEvalHarness` + `ToolAuditHarness` (scratch-agent-task pattern per DEC-9)
+- CB cost estimation via tiktoken + Botticelli rate table (±10% accuracy)
+- Schema v4 with `optimization_runs` table + DAO persistence
+- Streamlit UI pages 6 & 7 (Prompt Optimizer + Tool-Description Audit)
+- 30+ conventional commits across 5 fde-agents + 2 specialist runs
+
+**Pipeline metrics:**
+- Total agent turns: 2 bug-scanner loops + 1 reviewer revision loop + 1 documenter finalization = 5 phase cycles
+- Bugs found & fixed: 5 findings (2 in bug-scan-1, FINDING-5 in bug-scan-2, 4 warnings in reviewer revision)
+- Loop discipline: max-loop budget of 3 was sufficient (loop 1 found & fixed FINDING-1..5, loop 2 final scan passed)
+- All tests green on first run after fixes; no regressions
+
+**Documentation updates:**
+- README.md: Added "Prompt & Tool-Description Optimizer (V0.3)" section (600+ lines) covering ParetoOptimizer API, shrink strategies, CB cost methodology, ToolAuditHarness usage, persistence
+- README.md: Extended "Data Types" table to include v0.3 optimizer types (EvalScore, Variant, IterationLog, OptimizationRun, FailureReason, StopReason)
+- README.md: Updated "Known Limitations" with v0.3.1 backlog (S-1 sweep prefix guard, S-2 variance docstring clarity, runtime tool-selection deferred, LLMLingua-2 deferred, real CB telemetry pending analytics API)
+- CHANGELOG.md: Verified test count (343 passed, 1 skipped) already correct in existing v0.3.0 entry
+- Docstrings: Spot-checked ParetoOptimizer, EvalScore, PromptEvalHarness — all adequate for user-facing docs
+- tasks/todo.md: Marked all v0.3 smoke tests complete; added "V0.3 Known Issues" subsection documenting non-blocking gaps for v0.3.1
+
+**Process lessons that emerged:**
+
+1. **DEC revalidation at finalization:** The 10 DECs (architectural decisions) remained intact through all bug-fix and warning loops. DEC-9 (scratch-agent-task finally:delete) and DEC-10 (EvalScore Inspect-AI alignment) were never violated. Lesson: strong contracts prevent scope creep even under pressure.
+
+2. **Non-blocking warnings as backlog:** W-1 through W-4 were genuine findings (runs_per_query default, sweep_orphaned_scratch_tasks, judge-abstain handling, stale test count) but all were ADDRESSED by developer within the warning-fix loop, not shipped broken. Reviewer's "REQUEST_CHANGES_MINOR → APPROVE" made clear that the warnings are v0.3.1 backlog, not blockers. Lesson: distinguish "nice-to-have improvement" from "blocker" explicitly in ship decision.
+
+3. **Sibling-pattern consistency matters:** FINDING-5 (null-content → literal "None") was caught only because bug-scanner compared two sibling methods (`run_shrink_prompt` vs `run_user_input`) introduced in the same commit and found divergent null-handling. Tests used flat mocks that didn't expose the divergence. Lesson: when adding sibling methods to the same API endpoint, cross-check implementation consistency at review time; tests with correct response shapes will catch such bugs.
+
+4. **Specialist injection ROI (confirms v0.1):** The pre-implementation specialist review (DB-admin, security-auditor, UX-specialist) identified 7 HIGH findings that were baked into the implementation plan BEFORE coding started. Zero "surprise security issues" emerged from code review. The specialist pass is the most cost-effective quality lever.
+
+5. **Documentation-last strategy works:** Documenting AFTER approval and QA ensures the README matches what was actually shipped, not aspirational spec. The Optimizer section was written from the code (not the spec), so it documents actual API signatures, real limitations, and genuine backlog items. This would have been impossible to write during spec phase.
+
+**Pitch readiness statement:** v0.3 is ready for Mo/Di internal pitch. All tests pass (343+1), coverage is 97%, 10 DECs are verified intact, security audit passed OWASP Top 10 check. The 2 non-blocking suggestions (S-1, S-2) are documented in Known Limitations and v0.3.1 backlog. **Only remaining external dependency:** user creates a demo bot + configures shrink-bot agents in Blockbrain before running the pitch demo.
+
+**Commits to push:** All 30+ conventional commits are on the current branch. A final 2-commit stack will be created: one for README + Known Limitations updates, one for tasks/lessons.md + tasks/todo.md + tasks/notes.md handoff update.

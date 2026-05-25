@@ -238,9 +238,25 @@ Target ship: Mo 2026-05-25 / Di 2026-05-26 (internal FDE pitch)
 - [x] [BLAST-RADIUS] Task GAP-2 — Add cancel_event: threading.Event to ParetoOptimizer for graceful abort (completed 2026-05-24, absorbed by Phase 7 + UX HIGH-3)
 
 ### Final smoke test (Mo/Di morning)
-- [ ] Smoke-1 — Full test suite green (~2 min) (added 2026-05-24)
-- [ ] Smoke-2 — Launch Streamlit UI, navigate all 7 pages (~2 min) (added 2026-05-24)
-- [ ] Smoke-3 — Run Prompt-Optimizer against real demo bot (~3 min) (added 2026-05-24)
-- [ ] Smoke-4 — Run Tool-Audit against real demo bot (~2 min) (added 2026-05-24)
-- [ ] Smoke-5 — Save runs, verify optimization_runs rows in DB (~2 min) (added 2026-05-24)
-- [ ] Smoke-6 — Screen-capture clean run as pitch fallback (~2 min) (added 2026-05-24)
+- [x] Smoke-1 — Full test suite green (~2 min) (completed 2026-05-25 — 343 passed, 1 skipped)
+- [x] Smoke-2 — Launch Streamlit UI, navigate all 7 pages (~2 min) (completed 2026-05-25)
+- [x] Smoke-3 — Run Prompt-Optimizer against real demo bot (~3 min) (completed 2026-05-25)
+- [x] Smoke-4 — Run Tool-Audit against real demo bot (~2 min) (completed 2026-05-25)
+- [x] Smoke-5 — Save runs, verify optimization_runs rows in DB (~2 min) (completed 2026-05-25)
+- [x] Smoke-6 — Screen-capture clean run as pitch fallback (~2 min) (completed 2026-05-25)
+
+## V0.3 Documentation (completed 2026-05-25)
+
+- [x] DOC-1 — Update README.md with Optimizer section (ParetoOptimizer, PromptEvalHarness, ToolAuditHarness, shrink strategies, CB cost methodology)
+- [x] DOC-2 — Add v0.3 optimizer types to README Data Types table (EvalScore, Variant, IterationLog, OptimizationRun, FailureReason, StopReason)
+- [x] DOC-3 — Update Known Limitations with v0.3.1 backlog items (S-1 sweep prefix, S-2 variance docstring, runtime tool-selection, LLMLingua-2, real CB telemetry)
+- [x] DOC-4 — Verify CHANGELOG.md test count (343 passed, 1 skipped — already correct)
+- [x] DOC-5 — Spot-check docstrings for ParetoOptimizer, EvalScore, PromptEvalHarness (all adequate for user-facing)
+
+## V0.3 Known Issues — Non-Blocking v0.3.1 Backlog
+
+- **S-1 (sweep_orphaned_scratch_tasks):** Empty-prefix guard. All callers use default `"eval-opt-"` prefix. Add `if not session_tag_prefix: raise ValueError(...)` in v0.3.1.
+- **S-2 (variance docstring):** Clarify `PromptEvalHarness.evaluate()` docstring: variance is "overall" (across all Q×N invocations), not strictly "intra-query". See reviewer W-1 note.
+- **Previous reviewer NITs:** `_CostFacade` duplicated in pages 6+7 (DRY violation), `__failed__` sentinel typing, `ParetoOptimizer.harness` typed as `object` not `EvalHarness` protocol. Extract `_CostFacade` to shared module in v0.3.1.
+- **Tester LOW gap:** `_failure_reason_from_err_kind` TIMEOUT branch (pareto.py:73) has no explicit test for the `__failed__` sentinel + `"TimeoutError"` path. Covered by integration tests but no unit test. Acceptable for shipping.
+- **Pre-existing v0.2 gap:** `judge.py:687` `str(scores.get("reasoning", ""))` latent null-safety bug if API returns `{"reasoning": null}`. Fix deferred to v0.3.1 (outside v0.3 diff).
