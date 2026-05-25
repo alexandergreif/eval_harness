@@ -79,7 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Test Coverage
 
-- 313 passed, 1 skipped (from 253 in v0.2).
+- 343 passed, 1 skipped (from 253 in v0.2).
 - New optimizer test modules: `test_types.py`, `test_front.py`,
   `test_cost_estimator.py`, `test_strategies.py`, `test_harness.py`,
   `test_pareto.py`, `test_optimizer_end_to_end.py`.
