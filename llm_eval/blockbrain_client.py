@@ -503,7 +503,10 @@ class BlockbrainClient:
         )
         self._raise_for_http(resp, op="run_shrink_prompt")
         data = self._safe_json(resp)
-        out = data.get("content", "")
+        body = data.get("body", {})
+        if not isinstance(body, dict):
+            body = {}
+        out = body.get("content", "")
         return out if isinstance(out, str) else ""
 
     def run_user_input(
@@ -545,9 +548,12 @@ class BlockbrainClient:
         )
         self._raise_for_http(resp, op="run_user_input")
         data = self._safe_json(resp)
-        model_raw = data.get("model", "")
+        body = data.get("body", {})
+        if not isinstance(body, dict):
+            body = {}
+        model_raw = body.get("model", "")
         return UserInputResponse(
-            text=str(data.get("content", "")),
+            text=str(body.get("content", "")),
             model=str(model_raw) if model_raw else None,
             raw=data,
         )

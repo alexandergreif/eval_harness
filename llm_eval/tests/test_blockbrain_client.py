@@ -575,9 +575,12 @@ class TestRunShrinkPrompt:
     """Task 5.1 — run_shrink_prompt via /cortex/completions/v2/user-input."""
 
     def test_run_shrink_prompt_returns_assistant_text(self) -> None:
-        """run_shrink_prompt() returns the 'content' field from the response."""
+        """run_shrink_prompt() returns the 'content' field from the response body envelope."""
         client = BlockbrainClient(_make_config())
-        mock_resp = _mock_response(200, {"content": "shortened version here"})
+        mock_resp = _mock_response(200, {
+            "code": 200,
+            "body": {"content": "shortened version here", "model": "anthropic-claude-sonnet-4-6"},
+        })
 
         with patch("requests.post", return_value=mock_resp):
             out = client.run_shrink_prompt(
@@ -591,13 +594,16 @@ class TestRunUserInput:
     """Task 5.1 — run_user_input via /cortex/completions/v2/user-input."""
 
     def test_run_user_input_returns_response_object(self) -> None:
-        """run_user_input() returns a UserInputResponse with text and model."""
+        """run_user_input() returns a UserInputResponse with text and model from body envelope."""
         from llm_eval.blockbrain_client import UserInputResponse
 
         client = BlockbrainClient(_make_config())
         mock_resp = _mock_response(200, {
-            "content": "bot reply",
-            "model": "anthropic-claude-sonnet-4-6",
+            "code": 200,
+            "body": {
+                "content": "bot reply",
+                "model": "anthropic-claude-sonnet-4-6",
+            },
         })
 
         with patch("requests.post", return_value=mock_resp):
@@ -608,3 +614,60 @@ class TestRunUserInput:
         assert isinstance(resp, UserInputResponse)
         assert resp.text == "bot reply"
         assert resp.model == "anthropic-claude-sonnet-4-6"
+
+
+# ---------------------------------------------------------------------------
+# FIND-1 — Regression-guard: flat envelope must NOT produce content
+# ---------------------------------------------------------------------------
+
+class TestFind1RegressionGuard:
+    """Regression guard: flat envelope (old wrong shape) must return empty strings.
+
+    These tests prove the body-key requirement: if the API response is missing
+    the 'body' wrapper, the methods safely return empty defaults rather than
+    reading top-level keys.
+    """
+
+    def test_run_shrink_prompt_rejects_flat_envelope(self) -> None:
+        """FIND-1 regression: flat {'content': '...'} shape returns '' (no body key)."""
+        client = BlockbrainClient(_make_config())
+        # Old (wrong) flat shape — no 'body' wrapper
+        mock_resp = _mock_response(200, {"content": "should not surface"})
+
+        with patch("requests.post", return_value=mock_resp):
+            out = client.run_shrink_prompt(
+                instruction="Remove examples", content="long original"
+            )
+
+        # body-key is absent → must return "" not the top-level content
+        assert out == "", (
+            "run_shrink_prompt must read from body['content'], not data['content']. "
+            f"Got: {out!r}"
+        )
+
+    def test_run_user_input_rejects_flat_envelope(self) -> None:
+        """FIND-1 regression: flat {'content': '...', 'model': '...'} returns empty text."""
+        from llm_eval.blockbrain_client import UserInputResponse
+
+        client = BlockbrainClient(_make_config())
+        # Old (wrong) flat shape — no 'body' wrapper
+        mock_resp = _mock_response(200, {
+            "content": "should not surface",
+            "model": "anthropic-claude-sonnet-4-6",
+        })
+
+        with patch("requests.post", return_value=mock_resp):
+            resp = client.run_user_input(
+                bot_id="bot-1", agent_task_id="task-xyz", user_input="hi"
+            )
+
+        assert isinstance(resp, UserInputResponse)
+        # body-key is absent → text must be "" and model must be None
+        assert resp.text == "", (
+            "run_user_input must read from body['content'], not data['content']. "
+            f"Got: {resp.text!r}"
+        )
+        assert resp.model is None, (
+            "run_user_input must read model from body['model'], not data['model']. "
+            f"Got: {resp.model!r}"
+        )
