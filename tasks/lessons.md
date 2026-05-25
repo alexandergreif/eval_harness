@@ -244,3 +244,39 @@
 **Pattern:** The spec's `estimate_cb_cost(model, prompt_text, completion_text)` takes text strings, but the plan's version takes pre-counted token integers `estimate_cb_cost(*, model, prompt_tokens, completion_tokens)` with a separate `count_tokens()` function. This is an intentional improvement (better separation of concerns), not a bug.
 
 **Rule:** When validating a plan against a spec, signature differences in function APIs are acceptable if: (1) the plan explicitly defines the refined signature with tests, (2) the refined API is strictly more composable than the spec's pseudocode, and (3) the plan's UI/integration code demonstrates the composition works end-to-end. Document the divergence in the handoff so the developer knows the plan's version is authoritative.
+
+## 2026-05-25 — fde-tester V0.3 (re-audit) — INSERT OR IGNORE silences CHECK constraints in behavioral tests
+
+**Pattern:** The `save_optimization_run()` DAO method uses `INSERT OR IGNORE`, which silences SQLite CHECK constraint violations (the row is simply ignored rather than raising `IntegrityError`). A test that calls `save_optimization_run(mode="invalid_mode")` will not see an error — the row is silently dropped. CHECK constraint behavioral tests MUST bypass the DAO method and use a raw `dao.connection.execute("INSERT INTO ... VALUES ...")` without conflict resolution to trigger `IntegrityError`.
+
+**Rule:** Whenever a DAO method uses `INSERT OR IGNORE` or `INSERT OR REPLACE`, any test verifying a CHECK constraint MUST issue a plain `INSERT` via `dao.connection.execute()` directly. Never call the DAO method to test constraints — conflict-resolution clauses mask them.
+
+## 2026-05-25 — fde-tester V0.3 (re-audit) — Coverage ceiling for Streamlit-bound code is a structural constraint, not a gap
+
+**Pattern:** `llm_eval_ui/state.py`'s `init_session_state()` imports and calls `streamlit.session_state` and `streamlit.config.get_option()` at runtime. pytest with no Streamlit server cannot execute these lines regardless of how many tests are added. Adding env-var tests for `build_eval_config()` (the testable portion of state.py) correctly moves coverage from 0% to 72% for those lines, but the ceiling at 72% is imposed by the untestable Streamlit-bound function.
+
+**Rule:** When a library module contains both testable logic (pure functions, env-var lookups) and Streamlit-bound logic (session_state writes, st.warning() calls), accept the structural coverage ceiling and document it. The target for such modules is "cover all testable code" — not a fixed %-threshold. Report the untestable portion by name and line range in the handoff.
+
+## 2026-05-25 — fde-bug-scanner V0.3 — Sibling API methods on the same endpoint must use the same response-envelope parsing pattern
+
+**Pattern:** `run_shrink_prompt` and `run_user_input` call the same Blockbrain endpoint (`POST /cortex/completions/v2/user-input`) as `send_judge_request`, but parse the response at the wrong nesting level (`data.get("content")` instead of `data["body"]["content"]`). The existing method (`send_judge_request`) correctly unpacks the `body` dict; the new sibling methods did not follow the same pattern. Tests used flat mocks that matched the wrong implementation, so the bug passed all tests.
+
+**Rule:** When adding a new HTTP client method that calls the same API endpoint as an existing method, always verify the response-envelope parsing matches the existing method's pattern. Search for the canonical example in the codebase (the established method) and replicate its envelope-unpacking code verbatim. Never write a test mock with a different response shape than the existing tests for the same endpoint — this masks the discrepancy.
+
+## 2026-05-25 — fde-bug-scanner V0.3 — concurrent.futures.as_completed timeout must be on the iterator, not on fut.result()
+
+**Pattern:** `per_task_timeout` was applied to `fut.result(timeout=N)` after `as_completed(futures)` yielded the future. Since `as_completed` only yields completed futures, `fut.result()` always returns immediately — the timeout is dead code. A hung HTTP call inside a strategy blocked the entire iteration indefinitely, defeating the purpose of the configurable timeout.
+
+**Rule:** The correct place to enforce a per-iteration timeout in a `ThreadPoolExecutor` + `as_completed` pattern is `as_completed(futures, timeout=N)`. Applying timeout to `fut.result()` after the future has already completed is always a no-op. When you see `fut.result(timeout=...)` inside a `for fut in as_completed(...)` loop, the timeout is unreachable.
+
+## 2026-05-25 — fde-developer V0.3 bug-loop-1 — ThreadPoolExecutor context manager blocks on hung threads even after FuturesTimeoutError
+
+**Pattern:** When `as_completed(futures, timeout=T)` raises `FuturesTimeoutError`, you catch it and mark remaining futures as TIMEOUT. But if you're inside a `with ThreadPoolExecutor(...) as executor:` block, the `__exit__` calls `executor.shutdown(wait=True)` — which blocks for the full remaining duration of any hung thread. The timeout enforcement is effectively undone by the context manager's cleanup.
+
+**Rule:** When using `as_completed` with a timeout and you need the caller to return promptly on timeout: do NOT use the `with` context manager form. Instead, call `executor = ThreadPoolExecutor(...)` and then `executor.shutdown(wait=False)` in a `finally:` block. This allows hung daemon threads to finish in the background without blocking the caller.
+
+## 2026-05-25 — fde-developer V0.3 bug-loop-1 — Sibling API methods must copy response-envelope parsing verbatim from the canonical method
+
+**Pattern:** `run_shrink_prompt` and `run_user_input` called the same endpoint as `send_judge_request` but parsed the top-level JSON dict instead of `data["body"]`. The mock in the test used the wrong flat shape, so the bug passed all tests. The correct pattern (`envelope["body"]["content"]`) was already established in the canonical method.
+
+**Rule:** When writing a test for a new HTTP client method that calls the same endpoint as an existing method, copy the mock response shape verbatim from the existing test. Never invent a new response shape for the same endpoint — if the shapes differ, one is wrong and you've just hidden the bug.

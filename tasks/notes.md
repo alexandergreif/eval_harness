@@ -6053,3 +6053,251 @@ pattern — PASS.
 **Suite state:** 326 passed, 1 skipped (was 313 → +13 new tests for the gap closures). Runtime 18 s. Working tree clean except for these orchestrator-administrative additions.
 
 STATUS: READY_FOR_TESTER
+
+## Handoff: Tester (re-audit) → Bug-Scanner — 2026-05-25
+
+**Trigger:** Developer gap-fix loop closed 7 items in 6 commits (`5d922c8`–`073a222`). This block records the tester's independent verification of each closure.
+
+### Verification Matrix
+
+| Item | Commit | Code-OK | Test-OK | Coverage-OK | Notes |
+|------|--------|---------|---------|-------------|-------|
+| GAP-FIX 1 — Broken-eval guard in `pareto.py` (baseline `value=None` → `EVAL_LIKELY_BROKEN`; variant `value=None` → `FailureReason.JUDGE_UNKNOWN`) | `5d922c8` | YES | YES | YES | Guard at lines 100-117 of `pareto.py`. Both targeted tests PASS: `test_broken_eval_baseline_returns_eval_likely_broken` and `test_none_value_variant_recorded_as_judge_unknown_failure`. 2/2 green. |
+| GAP-FIX 2 — `_meets_min_info_density()` in `harness.py` + integration into `ToolAuditHarness.evaluate()` | `5d922c8` | YES | YES | YES | `_STOPWORDS` frozenset, `_CONTENT_TOKEN_RE = r"\b\w{4,}\b"`, threshold=0.80 all match spec. Short-circuit fires BEFORE `_fidelity_score()`. All 4 targeted tests (empty, content-drop, synonym-preserved, boundary) PASS. |
+| GAP-FIX 3 — DB CHECK-constraint behavioral tests (`mode` + `created_at`) | `4852907` | YES | YES | YES | `TestCheckConstraintsBehavioral` bypasses `INSERT OR IGNORE` via raw SQL, asserts `sqlite3.IntegrityError`. 2/2 PASS. |
+| SECONDARY-FIX 4 — Schema v3→v4 migration data-preservation | `b5036c9` | YES | YES | YES | `test_v3_to_v4_migration_preserves_existing_eval_results` inserts row before migration, opens EvalDAO (triggers migration), asserts row still retrievable with correct fields. PASS. |
+| SECONDARY-FIX 5 — `failure_badge()` extracted to `optimizer_widgets.py` + 11 unit tests | `0619af8` | YES | YES | YES | Page 6 now imports `failure_badge` from `optimizer_widgets`; function no longer embedded in page file. 11/11 tests in `llm_eval_ui/tests/test_failure_badge.py` PASS (all 6 FailureReason values, fallback, legend). |
+| SECONDARY-FIX 6 — `state.py` `shrink_bot_id`/`shrink_agent_task_id` env-var coverage | `55d05a3` | YES | YES | PARTIAL | 4 new tests in `TestBuildEvalConfigV03Fields` PASS. State.py measured at 72%. The remaining gap is `init_session_state()` (Streamlit-bound at call time, inherently untestable headless). Classified "borderline acceptable" in the previous audit; 75% ceiling is a structural constraint, not a closeable implementation gap. |
+| SECONDARY-FIX 7 — `TestOptimizationRunDAO._save()` extracted to module-level `_make_test_run()` | `073a222` | YES | YES | YES | `_make_test_run` is a module-level function at line 691 of `test_persistence.py`; `TestOptimizationRunDAO` has no `_save()` method. All 5 caller tests pass. |
+
+### Full Suite Result
+
+326 passed, 1 skipped in 17.14 s — matches developer's reported state exactly. No regression.
+
+### Coverage Summary
+
+Overall: 81%
+
+Non-Streamlit library modules below 75%:
+- `llm_eval_ui/state.py`: 72% — uncovered lines are `init_session_state()` (Streamlit-bound); accepted as structural ceiling.
+
+All other non-Streamlit library modules are at or above 75%. Streamlit page files and `optimizer_background.py` at 0% are expected and acceptable per established v0.2 policy.
+
+### Coverage Gap Scan
+
+All variant paths (baseline abstention, variant abstention, density-reject vs judge-delegate, shrink env-var vs None) have corresponding tests.
+
+Coverage gap scan: all variant paths have corresponding tests.
+
+- Tests verified: 326 (full suite) + 7 item-targeted sub-runs all independently green
+- All tests passing: yes
+- Notable findings: state.py 72% ceiling is structural (Streamlit-bound), not closeable without a Streamlit mock layer
+- Coverage gaps: none (structural 72% ceiling is accepted and documented)
+- STATUS: TESTS_PASSING
+
+## Handoff: Bug-Scanner → Developer — 2026-05-25
+
+- Passes run: 5
+- Findings: 4 (HIGH: 2, MEDIUM: 2, LOW: 0)
+- Files scanned: llm_eval/optimizer/ (all 6 modules), llm_eval/blockbrain_client.py, llm_eval/persistence.py, llm_eval/__init__.py, llm_eval/config.py, llm_eval_ui/optimizer_background.py, llm_eval_ui/optimizer_widgets.py, llm_eval_ui/pages/6_Prompt_Optimizer.py, llm_eval_ui/pages/7_Tool_Audit.py, llm_eval_ui/state.py
+- STATUS: BUGS_FOUND
+
+---
+
+### FINDING-1 [Pass 2, sibling-inconsistency] severity:HIGH
+
+**File:** `llm_eval/blockbrain_client.py:504-507` (`run_shrink_prompt`) and `:547-552` (`run_user_input`)
+
+**Category:** sibling-inconsistency
+
+**Description:** `run_shrink_prompt` and `run_user_input` both call the same endpoint (`POST /cortex/completions/v2/user-input`) as `send_judge_request`, but parse the response at the WRONG nesting level. `send_judge_request` correctly parses `envelope["body"]["content"]` (matching the API contract in notes.md: `{"code": 200, "body": {"gid": ..., "content": "..."}}`). Both new methods instead call `data.get("content", "")` on the TOP-LEVEL parsed dict, which never contains a `"content"` key — returning `""` every time. No exception is raised.
+
+**Evidence:** `send_judge_request` (lines 577-591 in `_parse_judge_response`): `body_section = envelope.get("body", {})` → `raw_content = body_section.get("content", "")`. This is the correct pattern for this endpoint. `run_shrink_prompt` (line 505): `out = data.get("content", "")` — `data` is the full envelope dict, not `body_section`. Sibling inconsistency confirmed.
+
+**Repro:** In production, `run_shrink_prompt(instruction="...", content="long text")` returns `""` regardless of the LLM's response. In `_LLMShrinker.apply()`: `candidate = ""`, `isinstance("", str)` is True, `len("") <= len(text)` is True, so `return candidate` returns `""`. The optimizer evaluates an empty string as the shrunk variant — never the LLM's actual suggestion. `run_user_input` has the same bug: `resp.text = ""` for all calls, so `PromptEvalHarness` evaluates an empty AUT response on every query, producing nonsensical scores.
+
+**Suggested fix:**
+```python
+# run_shrink_prompt — replace lines 505-507:
+data = self._safe_json(resp)
+body = data.get("body", {})
+if not isinstance(body, dict):
+    body = {}
+out = body.get("content", "")
+return out if isinstance(out, str) else ""
+
+# run_user_input — replace lines 548-552:
+data = self._safe_json(resp)
+body = data.get("body", {})
+if not isinstance(body, dict):
+    body = {}
+model_raw = body.get("model", "")
+return UserInputResponse(
+    text=str(body.get("content", "")),
+    model=str(model_raw) if model_raw else None,
+    raw=data,
+)
+```
+
+Tests in `test_blockbrain_client.py::TestRunShrinkPrompt` and `TestRunUserInput` must also update their mock responses from flat `{"content": "..."}` to the envelope shape `{"code": 200, "body": {"content": "...", "model": "..."}}`.
+
+---
+
+### FINDING-2 [Pass 4, missing-branch] severity:HIGH
+
+**File:** `llm_eval/optimizer/pareto.py:159-168` (the `ThreadPoolExecutor` and `as_completed` loop)
+
+**Category:** missing-branch
+
+**Description:** `per_task_timeout` is documented as "Per-strategy thread timeout in seconds" but is applied to `fut.result(timeout=self.per_task_timeout)` AFTER `as_completed(futures)` has already yielded the future — meaning the future has already completed, and `fut.result()` returns immediately regardless of the timeout value. The timeout never fires. A strategy whose HTTP call hangs (e.g. Blockbrain API takes 300 seconds) blocks `as_completed(futures)` indefinitely, freezing the entire iteration.
+
+**Evidence:** Python docs for `concurrent.futures.as_completed`: "yields each [future] as it completes." Once `as_completed` yields a future, it is by definition complete, so `.result(timeout=N)` on it always returns immediately. Verified empirically: calling `fut.result(timeout=0.0001)` on a future already yielded by `as_completed` succeeds instantly (no TimeoutError). The `per_task_timeout` parameter is effectively dead code.
+
+**Repro:** Set `per_task_timeout=1.0`, use a strategy whose `apply()` calls `time.sleep(300)`. The iteration blocks for 300 seconds. The background optimizer thread is frozen; the Streamlit UI's Stop button (cancel_event) is checked between iterations only, not during them, so it also has no effect during the hung iteration.
+
+**Suggested fix:**
+```python
+# Replace:
+for fut in as_completed(futures):
+    try:
+        result = fut.result(timeout=self.per_task_timeout)
+    except Exception as exc:
+        failures.append((futures[fut].name, FailureReason.NETWORK))
+        continue
+
+# With:
+try:
+    for fut in as_completed(futures, timeout=self.per_task_timeout):
+        try:
+            result = fut.result()
+        except Exception as exc:
+            failures.append((futures[fut].name, FailureReason.NETWORK))
+            continue
+        # ... rest of the loop body ...
+except concurrent.futures.TimeoutError:
+    # Mark all remaining incomplete futures as TIMEOUT failures
+    for fut, strat in futures.items():
+        if not fut.done():
+            failures.append((strat.name, FailureReason.TIMEOUT))
+```
+
+Note: `concurrent.futures.TimeoutError` must be imported at the top.
+
+---
+
+### FINDING-3 [Pass 2, sibling-inconsistency] severity:MEDIUM
+
+**File:** `llm_eval/optimizer/harness.py:110-112` (`PromptEvalHarness.evaluate`)
+
+**Category:** sibling-inconsistency
+
+**Description:** `PromptEvalHarness.evaluate()` returns `EvalScore(value=mean_score, cb_cost=total_cost)` with `cost_variance` defaulting to `0.0` and no `metadata` dict. The spec (M8, design §5.2, line 263) requires `cost_variance=stdev(cb_costs)` and `metadata={"unknown_count": ..., "n_runs": ...}`. Without `metadata`, the secondary broken-eval guard in `pareto.py` (lines 100-101: `n_runs = score0.metadata.get("n_runs", 0)` / `unknown * 2 >= n_runs`) is always skipped (because `n_runs` defaults to 0). The "Stability" metric (`v.variance`) displayed in `optimizer_widgets.py:114` is always 0.0 for all variants when using `PromptEvalHarness`.
+
+**Evidence:** `ToolAuditHarness.evaluate()` is the sibling function — it returns `EvalScore(value=score, cb_cost=cost)` (also no `cost_variance`), but `ToolAuditHarness` is single-run by design so variance is intentionally 0. `PromptEvalHarness` is multi-query (N queries) but also returns variance=0, diverging from the spec's requirement that "the harness returns `cost_variance = stddev(cb_cost across runs)`" (design doc §5.2 M8). The spec pseudocode (line 263 of design doc) explicitly shows `cost_variance=stdev(cb_costs) if len(cb_costs) >= 2 else 0.0`.
+
+**Suggested fix:**
+```python
+# In PromptEvalHarness.evaluate(), after the for loop:
+from statistics import stdev
+
+total_cost = sum(costs)
+mean_score = mean(scores) if scores else 0.0
+return EvalScore(
+    value=mean_score,
+    cb_cost=total_cost,
+    cost_variance=stdev(costs) if len(costs) >= 2 else 0.0,
+    metadata={"unknown_count": 0, "n_runs": len(scores)},
+)
+```
+
+---
+
+### FINDING-4 [Pass 4, missing-branch] severity:MEDIUM
+
+**File:** `llm_eval/optimizer/pareto.py:166-167` and `:178-179`
+
+**Category:** missing-branch
+
+**Description:** All failure reasons in the `as_completed` loop are classified as `FailureReason.NETWORK` regardless of the actual exception type. `concurrent.futures.TimeoutError` (from a strategy timing out), `requests.Timeout`, or any other exception all become `FailureReason.NETWORK`. `FailureReason.TIMEOUT` is defined in the enum but never set by `pareto.py`. The failure badge displayed in the UI (`optimizer_widgets.py: failure_badge`) shows `[NET]` for all failures, including genuine timeouts.
+
+**Evidence:** Lines 166-167: `except Exception as exc: failures.append((futures[fut].name, FailureReason.NETWORK))` — the exception `exc` is caught but its type is never inspected. Lines 178-179: the failure tuple from `_run`'s exception path contains `type(exc).__name__` as `err_kind`, but `err_kind` is assigned to `_` (discarded) at line 178: `_, strat_name, err_kind = result`. The `FailureReason.TIMEOUT` case in `failure_badge()` is unreachable under normal optimizer usage.
+
+**Suggested fix:**
+```python
+import concurrent.futures
+import requests
+
+def _classify_failure(exc: Exception) -> FailureReason:
+    if isinstance(exc, (concurrent.futures.TimeoutError, TimeoutError)):
+        return FailureReason.TIMEOUT
+    if isinstance(exc, (requests.Timeout,)):
+        return FailureReason.TIMEOUT
+    return FailureReason.NETWORK
+
+# Then in the as_completed except block:
+except Exception as exc:
+    failures.append((futures[fut].name, _classify_failure(exc)))
+
+# And in the __failed__ detection block:
+_, strat_name, err_kind = result
+reason = FailureReason.TIMEOUT if "Timeout" in err_kind else FailureReason.NETWORK
+failures.append((strat_name, reason))
+```
+
+## Bug-Scanner Loop: 1 (2026-05-25)
+
+Findings: 2 HIGH + 2 MEDIUM. Full loop triggered (dev → tester → bug-scanner re-run). Loop budget per skill: max 2 attempts; this is attempt 1.
+
+## Handoff: Developer (bug-fix loop 1) → Tester (2026-05-25)
+
+### Summary
+
+All 4 bug-scanner findings resolved. Suite: 330 passed, 1 skipped (was 326+1).
+
+### Fix details
+
+**FIND-1 (HIGH) — `f854014` — Response envelope parse bug in blockbrain_client.py**
+- Files changed: `llm_eval/blockbrain_client.py`, `llm_eval/tests/test_blockbrain_client.py`
+- `run_shrink_prompt` (line 505) and `run_user_input` (lines 548-552) read `data.get("content")` at top level. Fixed to `data.get("body", {}).get("content", "")` matching `send_judge_request`'s established pattern.
+- Updated two existing test mocks from flat `{"content": "..."}` to real envelope `{"code": 200, "body": {"content": "...", "model": "..."}}`. Both turned Red, then Green.
+- Added `TestFind1RegressionGuard` with two tests asserting the OLD flat shape returns `""` — proving the body-key requirement.
+- New tests: `test_run_shrink_prompt_rejects_flat_envelope`, `test_run_user_input_rejects_flat_envelope`
+
+**FIND-2 (HIGH) — `d8696f2` — `per_task_timeout` dead code in pareto.py**
+- Files changed: `llm_eval/optimizer/pareto.py`, `llm_eval/optimizer/tests/test_pareto.py`
+- Moved timeout from `fut.result(timeout=N)` (no-op on completed futures) to `as_completed(futures, timeout=N)`. Catch `FuturesTimeoutError` from the iterator; mark not-yet-done futures as `FailureReason.TIMEOUT`.
+- Key insight: `with ThreadPoolExecutor(...) as executor` blocks on `__exit__` until hung threads finish, negating the timeout. Fixed by using `executor = ThreadPoolExecutor(...)` + `executor.shutdown(wait=False)` in `finally:`.
+- Added: `_failure_reason_from_exc()` and `_failure_reason_from_err_kind()` helpers (also used by FIND-4).
+- New test: `test_per_task_timeout_kills_hung_strategy` (5s-sleep strategy, 0.5s timeout, asserts elapsed<3s and TIMEOUT in failures).
+
+**FIND-3 (MEDIUM) — `7e2a88c` — `PromptEvalHarness.evaluate()` missing variance and metadata**
+- Files changed: `llm_eval/optimizer/harness.py`, `llm_eval/optimizer/tests/test_harness.py`
+- Added `from statistics import stdev`. In `evaluate()`: compute `cost_variance = stdev(costs) if len(costs) >= 2 else 0.0` and return `metadata={"unknown_count": 0, "n_runs": len(scores)}`.
+- Updated `test_prompt_harness_averages_scores_and_sums_costs` to assert `cost_variance > 0.0` and `metadata["n_runs"] == 2`. Test turned Red, then Green.
+
+**FIND-4 (MEDIUM) — `13e6109` — All strategy failures classified as `NETWORK`**
+- Files changed: `llm_eval/optimizer/tests/test_pareto.py` (helpers added in FIND-2 commit)
+- `_failure_reason_from_exc()`: returns `TIMEOUT` for `TimeoutError`/`FuturesTimeoutError`/class name containing "Timeout"; else `NETWORK`. `_failure_reason_from_err_kind()`: same logic for string err_kind from `__failed__` sentinel path.
+- New test: `test_timeout_exception_recorded_as_timeout_reason` — strategy raises `concurrent.futures.TimeoutError`, asserts `FailureReason.TIMEOUT` in failures.
+
+### QA commands run
+
+```
+pytest -q  →  330 passed, 1 skipped in 18.12s  (baseline was 326+1)
+```
+
+All 4 fix commits pass individually and collectively. No existing tests broken.
+
+### Known edge cases
+
+- `executor.shutdown(wait=False)` leaves hung threads running as daemon threads. In tests this is fine. In production, if the JVM shuts down while threads sleep, they are abandoned. This is the standard trade-off for timeout enforcement with `ThreadPoolExecutor`.
+- `_failure_reason_from_err_kind` parses the string name of the exception class (recorded in `_run`'s except-block). If a future exception class is named e.g. `RequestsTimeout` (containing "Timeout"), it will correctly classify as TIMEOUT. Classes named `SlowResponseError` without "Timeout" classify as NETWORK.
+- `PromptEvalHarness.evaluate()` now sets `metadata["unknown_count"] = 0` unconditionally. It does not count `None`-scored results (since `run_eval` always returns a float). If `run_eval` were to return `None` scores in future, the unknown_count would need to be computed from the scores list.
+
+### Missed spot warnings
+
+Missed spot check: clean.
+
+No other call sites in the codebase use `fut.result(timeout=...)` inside `as_completed` loops. No other HTTP client methods parse the Blockbrain response at the wrong nesting level (verified by grepping for `data.get("content"` in blockbrain_client.py).
+
+- STATUS: READY_FOR_TESTER
