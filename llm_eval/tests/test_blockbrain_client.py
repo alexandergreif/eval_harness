@@ -671,3 +671,31 @@ class TestFind1RegressionGuard:
             "run_user_input must read model from body['model'], not data['model']. "
             f"Got: {resp.model!r}"
         )
+
+
+# ---------------------------------------------------------------------------
+# FIND-5 — Regression-guard: null content must NOT produce literal "None"
+# ---------------------------------------------------------------------------
+
+class TestFind5NullContentGuard:
+    """FIND-5 regression: body['content'] = null must return '' not the literal string 'None'."""
+
+    @patch("llm_eval.blockbrain_client.requests.post")
+    def test_run_user_input_handles_null_content(self, mock_post):  # type: ignore[no-untyped-def]
+        from llm_eval.blockbrain_client import UserInputResponse
+
+        mock_post.return_value.status_code = 200
+        mock_post.return_value.json.return_value = {
+            "code": 200,
+            "body": {"content": None, "model": "anthropic-claude-sonnet-4-6"},
+        }
+        mock_post.return_value.text = '{"code": 200, "body": {"content": null, "model": "anthropic-claude-sonnet-4-6"}}'
+        mock_post.return_value.content = mock_post.return_value.text.encode()
+
+        client = BlockbrainClient(_make_config())
+        resp = client.run_user_input(
+            bot_id="bot-1", agent_task_id="task-xyz", user_input="hi"
+        )
+        assert isinstance(resp, UserInputResponse)
+        assert resp.text == "", f"Expected '' for null content, got {resp.text!r}"  # NOT "None"
+        assert resp.model == "anthropic-claude-sonnet-4-6"

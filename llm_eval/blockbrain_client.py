@@ -551,10 +551,11 @@ class BlockbrainClient:
         body = data.get("body", {})
         if not isinstance(body, dict):
             body = {}
-        model_raw = body.get("model", "")
+        _content = body.get("content")
+        _model = body.get("model")
         return UserInputResponse(
-            text=str(body.get("content", "")),
-            model=str(model_raw) if model_raw else None,
+            text=_content if isinstance(_content, str) else "",
+            model=_model if isinstance(_model, str) and _model else None,
             raw=data,
         )
 
