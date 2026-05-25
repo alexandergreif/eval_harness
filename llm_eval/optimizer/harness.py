@@ -59,6 +59,10 @@ class PromptEvalHarness:
         eval_criteria: Criteria passed to run_eval.
         cost_estimator: Duck-typed cost estimator (matches _CostEstimatorLike).
         bb_client: BlockbrainClient instance.
+        runs_per_query: Number of times each query is repeated (Spec §5.3).
+            Variance is intra-query: for each query we collect N cost samples,
+            then compute overall stdev across all individual invocations.
+            Default is 3, matching Spec §5.3 line 216.
     """
 
     aut_bot_id: str
@@ -68,9 +72,20 @@ class PromptEvalHarness:
     eval_criteria: list[str]
     cost_estimator: _CostEstimatorLike
     bb_client: object             # BlockbrainClient
+    runs_per_query: int = 3
 
     def evaluate(self, candidate: str) -> EvalScore:
         """Score candidate and return EvalScore(value=mean_score, cb_cost=total_cb_cost).
+
+        Inner loop structure (Spec §5.3):
+            for query in test_queries:
+                for _ in range(runs_per_query):
+                    invoke AUT, judge, collect score + cost
+
+        Variance is computed across ALL individual invocations (intra-query
+        stability: how much does cost vary when running the same query N times).
+        This yields len(test_queries) * runs_per_query total invocations per
+        variant.
 
         Raises:
             Any exception from run_eval or bb_client — the scratch task is
@@ -83,38 +98,57 @@ class PromptEvalHarness:
         try:
             scores: list[float] = []
             costs: list[int] = []
+            unknown_count = 0
             for query in self.test_queries:
-                resp = self.bb_client.run_user_input(
-                    bot_id=self.aut_bot_id,
-                    agent_task_id=scratch_id,
-                    user_input=query,
-                )
-                result = run_eval(
-                    EvalInput(
-                        prompt=query,
-                        output=resp.text,
-                        model=self.aut_model,
-                        mode=EvalMode.JUDGE,
-                        eval_criteria=self.eval_criteria,
-                    ),
-                    self.judge_config,
-                )
-                scores.append(result.score)
-                costs.append(
-                    self.cost_estimator.estimate(
-                        model=self.aut_model,
-                        prompt_text=candidate + query,
-                        completion_text=resp.text,
+                for _ in range(self.runs_per_query):
+                    resp = self.bb_client.run_user_input(
+                        bot_id=self.aut_bot_id,
+                        agent_task_id=scratch_id,
+                        user_input=query,
                     )
+                    result = run_eval(
+                        EvalInput(
+                            prompt=query,
+                            output=resp.text,
+                            model=self.aut_model,
+                            mode=EvalMode.JUDGE,
+                            eval_criteria=self.eval_criteria,
+                        ),
+                        self.judge_config,
+                    )
+                    # W-3: judge abstain guard — None score means judge abstained.
+                    # Increment unknown_count and skip so mean() is not called on None.
+                    # Spec §5.3 lines 238-258: "if result.score is None: continue".
+                    if result.score is None:
+                        unknown_count += 1
+                        continue
+                    scores.append(result.score)
+                    costs.append(
+                        self.cost_estimator.estimate(
+                            model=self.aut_model,
+                            prompt_text=candidate + query,
+                            completion_text=resp.text,
+                        )
+                    )
+            # All judges abstained across all queries × runs.
+            if not scores:
+                return EvalScore(
+                    value=None,
+                    cb_cost=0,
+                    metadata={
+                        "unknown_count": unknown_count,
+                        "n_runs": 0,
+                        "failure": "all_judges_abstained",
+                    },
                 )
             total_cost = sum(costs)
-            mean_score = mean(scores) if scores else 0.0
+            mean_score = mean(scores)
             cost_variance = stdev(costs) if len(costs) >= 2 else 0.0
             return EvalScore(
                 value=mean_score,
                 cb_cost=total_cost,
                 cost_variance=cost_variance,
-                metadata={"unknown_count": 0, "n_runs": len(scores)},
+                metadata={"unknown_count": unknown_count, "n_runs": len(scores)},
             )
         finally:
             try:

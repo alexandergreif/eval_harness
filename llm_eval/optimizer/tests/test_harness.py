@@ -65,6 +65,7 @@ def test_prompt_harness_creates_scratch_task_then_deletes_in_finally(monkeypatch
         eval_criteria=["clarity"],
         cost_estimator=_StubCostEstimator(),
         bb_client=bb,
+        runs_per_query=1,  # 1 run per query for a simple cost-equality assertion
     )
     result = h.evaluate("variant prompt")
 
@@ -102,7 +103,7 @@ def test_prompt_harness_deletes_task_even_on_eval_failure(monkeypatch):
 
 
 def test_prompt_harness_averages_scores_and_sums_costs(monkeypatch):
-    """Multiple queries: score is averaged, cost is summed, variance computed, n_runs set."""
+    """Multiple queries with runs_per_query=1: score is averaged, cost is summed, variance computed, n_runs set."""
     bb = MagicMock()
     bb.create_agent_task.return_value = "scratch-3"
     # Use replies of different lengths so per-run costs vary → cost_variance > 0
@@ -132,6 +133,7 @@ def test_prompt_harness_averages_scores_and_sums_costs(monkeypatch):
         eval_criteria=[],
         cost_estimator=_StubCostEstimator(),
         bb_client=bb,
+        runs_per_query=1,  # 1 run per query: 2 total invocations
     )
     result = h.evaluate("v")
     assert isinstance(result, EvalScore)
@@ -142,9 +144,9 @@ def test_prompt_harness_averages_scores_and_sums_costs(monkeypatch):
     assert result.cost_variance > 0.0, (
         f"cost_variance must be > 0.0 when per-run costs differ, got {result.cost_variance}"
     )
-    # Spec M8: metadata must include n_runs = number of queries executed
+    # Spec M8: metadata must include n_runs = number of invocations (queries × runs_per_query)
     assert result.metadata.get("n_runs") == 2, (
-        f"metadata['n_runs'] must equal number of queries (2), got {result.metadata}"
+        f"metadata['n_runs'] must equal total invocations (2), got {result.metadata}"
     )
 
 
@@ -252,4 +254,84 @@ def test_min_info_density_threshold_boundary():
     )
     assert _meets_min_info_density(original, candidate_79, threshold=0.80) is False, (
         "70% overlap should be rejected (< threshold)"
+    )
+
+
+# ---------------------------------------------------------------------------
+# W-1 — runs_per_query field + nested loop (Spec §5.3)
+# ---------------------------------------------------------------------------
+
+def test_prompt_harness_runs_each_query_n_times(monkeypatch):
+    """W-1: Each query must be run runs_per_query times (intra-query variance).
+
+    With 2 test queries and runs_per_query=3, bb.run_user_input must be called
+    6 times total (3 times with user_input='q1' and 3 times with user_input='q2').
+    The total call count also equals len(test_queries) * runs_per_query.
+    """
+    bb = MagicMock()
+    bb.create_agent_task.return_value = "scratch-rr"
+    bb.run_user_input.return_value = MagicMock(text="reply", model="m", raw={})
+
+    monkeypatch.setattr(
+        "llm_eval.optimizer.harness.run_eval",
+        _stub_run_eval_factory(0.8),
+    )
+
+    h = PromptEvalHarness(
+        aut_bot_id="bot-1",
+        aut_model="m",
+        test_queries=["q1", "q2"],
+        judge_config=MagicMock(),
+        eval_criteria=[],
+        cost_estimator=_StubCostEstimator(),
+        bb_client=bb,
+        runs_per_query=3,
+    )
+    h.evaluate("variant")
+
+    # Total invocations: 2 queries × 3 runs = 6
+    assert bb.run_user_input.call_count == 6, (
+        f"Expected 6 total calls (2 queries × 3 runs), got {bb.run_user_input.call_count}"
+    )
+
+    # Per-query repetition check: 'q1' called 3 times, 'q2' called 3 times
+    all_inputs = [
+        call.kwargs.get("user_input", call.args[0] if call.args else None)
+        for call in bb.run_user_input.call_args_list
+    ]
+    q1_count = all_inputs.count("q1")
+    q2_count = all_inputs.count("q2")
+    assert q1_count == 3, (
+        f"Expected 'q1' to be called 3 times, got {q1_count}. All inputs: {all_inputs}"
+    )
+    assert q2_count == 3, (
+        f"Expected 'q2' to be called 3 times, got {q2_count}. All inputs: {all_inputs}"
+    )
+
+
+def test_prompt_harness_runs_per_query_default_is_3(monkeypatch):
+    """W-1: Default runs_per_query=3; single query → 3 run_user_input calls."""
+    bb = MagicMock()
+    bb.create_agent_task.return_value = "scratch-def"
+    bb.run_user_input.return_value = MagicMock(text="r", model="m", raw={})
+
+    monkeypatch.setattr(
+        "llm_eval.optimizer.harness.run_eval",
+        _stub_run_eval_factory(0.9),
+    )
+
+    h = PromptEvalHarness(
+        aut_bot_id="bot-1",
+        aut_model="m",
+        test_queries=["q1"],
+        judge_config=MagicMock(),
+        eval_criteria=[],
+        cost_estimator=_StubCostEstimator(),
+        bb_client=bb,
+        # No runs_per_query → should default to 3
+    )
+    h.evaluate("variant")
+
+    assert bb.run_user_input.call_count == 3, (
+        f"Default runs_per_query=3, single query → 3 calls. Got {bb.run_user_input.call_count}"
     )
