@@ -15,6 +15,7 @@ in the runner so eval data is cleaned up even on judge parse failures.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import re
 import uuid
@@ -411,15 +412,27 @@ class BlockbrainClient:
     # v0.3 — Scratch-agent-task + shrink-prompt support
     # ---------------------------------------------------------------------------
 
-    def create_agent_task(self, *, bot_id: str, prompt: str) -> str:
+    def create_agent_task(
+        self,
+        *,
+        bot_id: str,
+        prompt: str,
+        session_tag: str | None = None,
+    ) -> str:
         """POST /cortex/agent-task. Returns the new agent_task_id.
 
         Used by PromptEvalHarness to create a scratch agent-task per variant.
         The task MUST be deleted in a finally: block (see DEC-9 scratch-agent-task pattern).
 
+        The task's 'name' field is set to 'eval-opt-{session_tag}' when session_tag
+        is provided, or 'eval-opt-{uuid8}' when not. This prefix enables
+        sweep_orphaned_scratch_tasks (M6) to identify and clean up stranded tasks.
+
         Args:
             bot_id: The AUT bot to attach the task to.
             prompt: The variant system prompt to test.
+            session_tag: Optional session-UUID prefix for the task name. Auto-generated
+                from a short UUID fragment if not provided.
 
         Returns:
             agent_task_id (str) — the 'id' from the response body.
@@ -428,7 +441,12 @@ class BlockbrainClient:
             BlockbrainAPIError: On non-2xx HTTP response or missing 'id' field.
         """
         url = f"{self._base_url}/cortex/agent-task"
-        body = {"botId": bot_id, "prompt": prompt}
+        tag = session_tag if session_tag is not None else uuid.uuid4().hex[:8]
+        body = {
+            "botId": bot_id,
+            "prompt": prompt,
+            "name": f"eval-opt-{tag}",
+        }
         resp = requests.post(
             url,
             headers=self._headers(),
@@ -446,6 +464,61 @@ class BlockbrainClient:
                 response_body=self._redact(str(data)[:256]),
             )
         return task_id
+
+    def sweep_orphaned_scratch_tasks(
+        self,
+        *,
+        bot_id: str,
+        session_tag_prefix: str = "eval-opt-",
+    ) -> int:
+        """M6: List agent-tasks for bot_id whose name starts with session_tag_prefix,
+        delete each. Returns the count of deleted tasks.
+
+        Called at ParetoOptimizer.optimize() start AND at process atexit (registered
+        by ParetoOptimizer.set_sweep_client). This prevents leftover scratch state
+        from prior runs from influencing subsequent optimization runs (Anthropic-warning
+        mitigation: leftover agent-task state can grant unfair advantage to later variants).
+
+        Implementation:
+          1. GET /cortex/active-bot/{bot_id} → parse agentTasks list.
+          2. Filter tasks whose name starts with session_tag_prefix.
+          3. DELETE each matching task (idempotent — 404 silently swallowed).
+          4. Return count of tasks deleted.
+
+        Args:
+            bot_id: The Blockbrain bot whose agent-tasks to sweep.
+            session_tag_prefix: Name prefix identifying scratch tasks. Default 'eval-opt-'.
+
+        Returns:
+            int — count of tasks deleted.
+
+        Raises:
+            BlockbrainAPIError: On non-200 GET response.
+        """
+        url = f"{self._base_url}/cortex/active-bot/{bot_id}"
+        resp = requests.get(
+            url,
+            headers=self._headers(),
+            timeout=self._timeout,
+            allow_redirects=False,  # SEC-F3
+        )
+        self._raise_for_status(resp, "sweep_orphaned_scratch_tasks")
+
+        data = self._safe_json(resp)
+        agent_tasks: list[dict] = data.get("agentTasks", [])
+
+        deleted = 0
+        for task in agent_tasks:
+            name: str = task.get("name", "") or ""
+            task_id: str = task.get("id", "") or ""
+            if name.startswith(session_tag_prefix) and task_id:
+                try:
+                    self.delete_agent_task(task_id)
+                    deleted += 1
+                except Exception:
+                    # Best-effort sweep: log but do not abort on individual delete failure.
+                    pass
+        return deleted
 
     def delete_agent_task(self, agent_task_id: str) -> None:
         """DELETE /cortex/agent-task/{id}.

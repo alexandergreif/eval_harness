@@ -363,3 +363,90 @@ def test_per_task_timeout_kills_hung_strategy():
     )
     failure_names = [name for name, _ in log.failures]
     assert "hung" in failure_names, f"Expected 'hung' in failure names, got: {failure_names}"
+
+
+# ---------------------------------------------------------------------------
+# W-2 — optimize() M6 sweep prelude (Spec §5.1 Step 0 + §5.6)
+# ---------------------------------------------------------------------------
+
+class TestOptimizeSweepPrelude:
+    """W-2: ParetoOptimizer.optimize() calls sweep at start when sweep client is configured."""
+
+    def test_optimize_calls_sweep_at_start(self) -> None:
+        """W-2: When set_sweep_client is called, optimize() invokes sweep_orphaned_scratch_tasks
+        before evaluating the baseline (Phase R.7 test snippet)."""
+        call_order: list[str] = []
+
+        bb_client = MagicMock()
+        bb_client.sweep_orphaned_scratch_tasks.side_effect = (
+            lambda **kw: call_order.append("sweep") or 0
+        )
+
+        harness = MagicMock()
+
+        def _harness_evaluate(candidate: str) -> EvalScore:
+            call_order.append("evaluate")
+            return EvalScore(value=0.9, cb_cost=100)
+
+        harness.evaluate.side_effect = _harness_evaluate
+
+        opt = ParetoOptimizer(
+            harness=harness,
+            strategies=[],
+            cost_estimator=MagicMock(),
+            max_iter=0,
+        )
+        opt.set_sweep_client(bb_client, bot_id="bot-sweep")
+        opt.optimize("baseline")
+
+        assert "sweep" in call_order, "sweep was not called during optimize()"
+        assert "evaluate" in call_order, "harness.evaluate was not called"
+        assert call_order.index("sweep") < call_order.index("evaluate"), (
+            f"sweep must happen BEFORE evaluate. Order: {call_order}"
+        )
+        bb_client.sweep_orphaned_scratch_tasks.assert_called_once_with(bot_id="bot-sweep")
+
+    def test_optimize_without_sweep_client_does_not_call_sweep(self) -> None:
+        """W-2: Without set_sweep_client(), optimize() does not attempt a sweep."""
+        bb_client = MagicMock()
+
+        harness = MagicMock()
+        harness.evaluate.return_value = EvalScore(value=0.9, cb_cost=100)
+
+        opt = ParetoOptimizer(
+            harness=harness,
+            strategies=[],
+            cost_estimator=MagicMock(),
+            max_iter=0,
+        )
+        # No set_sweep_client call
+        opt.optimize("baseline")
+
+        bb_client.sweep_orphaned_scratch_tasks.assert_not_called()
+
+    def test_set_sweep_client_registers_atexit(self) -> None:
+        """W-2: set_sweep_client() registers an atexit hook (verified via atexit module)."""
+        import atexit as atexit_mod
+        from unittest.mock import patch
+
+        registered_funcs: list = []
+
+        def capture_register(fn, *args, **kwargs):  # type: ignore[no-untyped-def]
+            registered_funcs.append(fn)
+
+        bb_client = MagicMock()
+        harness = MagicMock()
+
+        opt = ParetoOptimizer(
+            harness=harness,
+            strategies=[],
+            cost_estimator=MagicMock(),
+            max_iter=0,
+        )
+
+        with patch.object(atexit_mod, "register", side_effect=capture_register):
+            opt.set_sweep_client(bb_client, bot_id="bot-atexit")
+
+        assert len(registered_funcs) == 1, (
+            f"Expected 1 atexit registration, got {len(registered_funcs)}"
+        )

@@ -699,3 +699,104 @@ class TestFind5NullContentGuard:
         assert isinstance(resp, UserInputResponse)
         assert resp.text == "", f"Expected '' for null content, got {resp.text!r}"  # NOT "None"
         assert resp.model == "anthropic-claude-sonnet-4-6"
+
+
+# ---------------------------------------------------------------------------
+# W-2 — sweep_orphaned_scratch_tasks + session_tag in create_agent_task (M6)
+# ---------------------------------------------------------------------------
+
+
+class TestSweepOrphanedScratchTasks:
+    """W-2: BlockbrainClient.sweep_orphaned_scratch_tasks() (Spec §5.6 M6)."""
+
+    def test_sweep_deletes_only_tagged_tasks(self) -> None:
+        """sweep_orphaned_scratch_tasks deletes tasks whose name starts with 'eval-opt-'
+        and returns the count of deleted tasks. Tasks with other names are untouched."""
+        client = BlockbrainClient(_make_config())
+        # GET /cortex/active-bot/{bot_id} returns agentTasks list
+        get_body = {
+            "agentTasks": [
+                {"id": "task-a", "name": "eval-opt-abc"},
+                {"id": "task-b", "name": "user-real"},
+                {"id": "task-c", "name": "eval-opt-xyz"},
+            ]
+        }
+
+        deleted_urls: list[str] = []
+
+        def fake_delete(url, **kwargs):
+            deleted_urls.append(url)
+            mock = MagicMock()
+            mock.status_code = 204
+            return mock
+
+        with patch("requests.get", return_value=_mock_response(200, get_body)):
+            with patch("requests.delete", side_effect=fake_delete):
+                count = client.sweep_orphaned_scratch_tasks(bot_id="bot-1")
+
+        assert count == 2, f"Expected 2 deletions, got {count}"
+        # task-a and task-c deleted; task-b NOT deleted
+        assert any("task-a" in url for url in deleted_urls), f"task-a not deleted: {deleted_urls}"
+        assert any("task-c" in url for url in deleted_urls), f"task-c not deleted: {deleted_urls}"
+        assert not any("task-b" in url for url in deleted_urls), (
+            f"task-b should NOT be deleted: {deleted_urls}"
+        )
+
+    def test_sweep_returns_zero_when_no_tagged_tasks(self) -> None:
+        """sweep returns 0 when no agent-tasks have the eval-opt- prefix."""
+        client = BlockbrainClient(_make_config())
+        get_body = {
+            "agentTasks": [
+                {"id": "task-x", "name": "real-user-task"},
+            ]
+        }
+
+        with patch("requests.get", return_value=_mock_response(200, get_body)):
+            with patch("requests.delete") as mock_del:
+                count = client.sweep_orphaned_scratch_tasks(bot_id="bot-1")
+
+        assert count == 0
+        mock_del.assert_not_called()
+
+    def test_sweep_empty_agent_tasks_returns_zero(self) -> None:
+        """sweep returns 0 when agentTasks list is empty."""
+        client = BlockbrainClient(_make_config())
+        get_body = {"agentTasks": []}
+
+        with patch("requests.get", return_value=_mock_response(200, get_body)):
+            with patch("requests.delete") as mock_del:
+                count = client.sweep_orphaned_scratch_tasks(bot_id="bot-1")
+
+        assert count == 0
+        mock_del.assert_not_called()
+
+
+class TestCreateAgentTaskSessionTag:
+    """W-2: create_agent_task must embed session_tag prefix in the POST body 'name' field."""
+
+    def test_create_agent_task_uses_eval_opt_prefix_in_name(self) -> None:
+        """create_agent_task() includes 'name' field starting with 'eval-opt-' in POST body."""
+        client = BlockbrainClient(_make_config())
+        mock_resp = _mock_response(200, {"id": "task-new"})
+
+        with patch("requests.post", return_value=mock_resp) as mock_post:
+            client.create_agent_task(bot_id="b", prompt="p")
+
+        posted_json = mock_post.call_args.kwargs["json"]
+        assert "name" in posted_json, f"'name' field missing from POST body: {posted_json}"
+        assert posted_json["name"].startswith("eval-opt-"), (
+            f"'name' must start with 'eval-opt-', got: {posted_json['name']!r}"
+        )
+
+    def test_create_agent_task_accepts_explicit_session_tag(self) -> None:
+        """create_agent_task() uses the provided session_tag in the name field."""
+        client = BlockbrainClient(_make_config())
+        mock_resp = _mock_response(200, {"id": "task-tagged"})
+
+        with patch("requests.post", return_value=mock_resp) as mock_post:
+            client.create_agent_task(bot_id="b", prompt="p", session_tag="mysession")
+
+        posted_json = mock_post.call_args.kwargs["json"]
+        assert posted_json["name"] == "eval-opt-mysession", (
+            f"Expected 'eval-opt-mysession', got: {posted_json['name']!r}"
+        )

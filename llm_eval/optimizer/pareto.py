@@ -17,6 +17,7 @@ GAP-FIX 1: baseline abstention guard + variant None-value filter.
 """
 from __future__ import annotations
 
+import atexit
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -102,9 +103,47 @@ class ParetoOptimizer:
     shrink_llm: object | None = None        # BlockbrainClient for LLM strategies
     rng_seed: int | None = None
     cancel_event: threading.Event | None = field(default=None)
+    # W-2: M6 sweep support — set via set_sweep_client(), not via constructor
+    # (kept private to avoid polluting the dataclass __init__ signature)
+    _sweep_client: object | None = field(default=None, repr=False)
+    _sweep_bot_id: str | None = field(default=None, repr=False)
+
+    def set_sweep_client(self, bb_client: object, bot_id: str) -> None:
+        """Configure the M6 orphan-sweep client.
+
+        When called, this method:
+        1. Stores bb_client and bot_id for use in optimize() prelude.
+        2. Registers an atexit hook that calls sweep_orphaned_scratch_tasks
+           so any crash-stranded eval-opt-* tasks are cleaned up at process exit.
+
+        Design choice (documented per spec §5.6): the atexit hook is registered
+        at set_sweep_client() time rather than in optimize(), so it fires even
+        if optimize() is never called (e.g., UI page torn down before run starts).
+        The hook is best-effort; exceptions are silently suppressed to avoid
+        masking the original exit reason.
+
+        Args:
+            bb_client: A BlockbrainClient instance (duck-typed; uses .sweep_orphaned_scratch_tasks).
+            bot_id: The AUT bot ID to sweep.
+        """
+        self._sweep_client = bb_client
+        self._sweep_bot_id = bot_id
+
+        def _atexit_sweep() -> None:
+            try:
+                bb_client.sweep_orphaned_scratch_tasks(bot_id=bot_id)  # type: ignore[union-attr]
+            except Exception:
+                pass  # Best-effort cleanup; never propagate atexit errors.
+
+        atexit.register(_atexit_sweep)
 
     def optimize(self, baseline: str) -> OptimizationRun:
         """Run the optimization loop and return the full OptimizationRun.
+
+        M6 prelude: if a sweep client is configured (via set_sweep_client), calls
+        sweep_orphaned_scratch_tasks at the start to clear any eval-opt-* tasks
+        left by previous crashed runs. This prevents stale scratch state from
+        influencing the new run.
 
         Args:
             baseline: The initial (baseline) text to optimize.
@@ -112,6 +151,15 @@ class ParetoOptimizer:
         Returns:
             OptimizationRun with baseline, best, history, stop reason, and CB spent.
         """
+        # W-2: M6 sweep prelude — remove orphaned scratch tasks before evaluating baseline.
+        if self._sweep_client is not None and self._sweep_bot_id is not None:
+            try:
+                self._sweep_client.sweep_orphaned_scratch_tasks(  # type: ignore[union-attr]
+                    bot_id=self._sweep_bot_id
+                )
+            except Exception:
+                pass  # Best-effort; never abort an optimize() run due to sweep failure.
+
         score0: EvalScore = self.harness.evaluate(baseline)
         total_cb_spent = score0.cb_cost
 
