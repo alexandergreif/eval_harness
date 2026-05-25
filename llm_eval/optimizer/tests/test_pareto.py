@@ -287,6 +287,40 @@ def test_none_value_variant_recorded_as_judge_unknown_failure():
 # FIND-2 — per_task_timeout must apply to as_completed iterator, not fut.result()
 # ---------------------------------------------------------------------------
 
+def test_timeout_exception_recorded_as_timeout_reason():
+    """FIND-4: A strategy whose apply() raises concurrent.futures.TimeoutError must
+    record FailureReason.TIMEOUT, not FailureReason.NETWORK."""
+    import concurrent.futures
+
+    class _TimeoutStrategy:
+        name = "timeout_strat"
+        deterministic = True
+
+        def apply(self, text, llm=None):
+            raise concurrent.futures.TimeoutError("simulated timeout")
+
+    h = _Harness({"orig": (0.9, 100)})
+    opt = ParetoOptimizer(
+        harness=h,
+        strategies=[_TimeoutStrategy()],
+        cost_estimator=None,
+        threshold=0.7,
+        max_iter=1,
+        cb_budget=10_000,
+        concurrency=1,
+    )
+    run = opt.optimize("orig")
+
+    assert len(run.history) == 1
+    log = run.history[0]
+    assert len(log.failures) == 1
+    strat_name, reason = log.failures[0]
+    assert strat_name == "timeout_strat"
+    assert reason == FailureReason.TIMEOUT, (
+        f"Expected TIMEOUT for concurrent.futures.TimeoutError, got: {reason}"
+    )
+
+
 def test_per_task_timeout_kills_hung_strategy():
     """FIND-2: A strategy that sleeps longer than per_task_timeout must be
     recorded as TIMEOUT failure and optimize() must return in ~timeout seconds,
