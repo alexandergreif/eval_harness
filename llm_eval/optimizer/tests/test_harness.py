@@ -258,6 +258,118 @@ def test_min_info_density_threshold_boundary():
 
 
 # ---------------------------------------------------------------------------
+# W-3 — Judge abstain / None score handling (Spec §5.3 M2)
+# ---------------------------------------------------------------------------
+
+def _stub_run_eval_with_nones(none_indices: set[int]):
+    """Build a run_eval stub that returns score=None for calls at given indices."""
+    call_count = [0]
+
+    def stub(eval_input, config):
+        idx = call_count[0]
+        call_count[0] += 1
+        score = None if idx in none_indices else 0.85
+        return EvalResult(
+            id="r1",
+            mode=EvalMode.JUDGE,
+            score=score,  # type: ignore[arg-type]
+            passed=False if score is None else score >= 0.7,
+            dimensions=EvalDimensions(0.9, 0.9, 0.9, HallucinationRisk.LOW),
+            reasoning="abstain" if score is None else "ok",
+        )
+    return stub
+
+
+def test_prompt_harness_skips_none_scores_and_tracks_unknown_count(monkeypatch):
+    """W-3: When run_eval returns score=None (judge abstain), unknown_count is incremented
+    and the None is NOT appended to scores. mean() must only see non-None scores.
+
+    With 2 queries, runs_per_query=3 (6 total calls), and calls at index 1 and 4
+    returning None, we expect:
+      - unknown_count = 2
+      - n_runs = 4 (non-None)
+      - value = 0.85 (mean of 4 non-None scores)
+    """
+    bb = MagicMock()
+    bb.create_agent_task.return_value = "scratch-w3"
+    bb.run_user_input.return_value = MagicMock(text="reply", model="m", raw={})
+
+    # Call indices 1 and 4 return None; the other 4 return 0.85
+    monkeypatch.setattr(
+        "llm_eval.optimizer.harness.run_eval",
+        _stub_run_eval_with_nones(none_indices={1, 4}),
+    )
+
+    h = PromptEvalHarness(
+        aut_bot_id="bot-1",
+        aut_model="m",
+        test_queries=["q1", "q2"],
+        judge_config=MagicMock(),
+        eval_criteria=[],
+        cost_estimator=_StubCostEstimator(),
+        bb_client=bb,
+        runs_per_query=3,
+    )
+    result = h.evaluate("variant")
+
+    assert result.value == pytest.approx(0.85), (
+        f"value should be mean of non-None scores (0.85), got {result.value}"
+    )
+    assert result.metadata.get("unknown_count") == 2, (
+        f"unknown_count should be 2, got {result.metadata}"
+    )
+    assert result.metadata.get("n_runs") == 4, (
+        f"n_runs should be 4 (non-None), got {result.metadata}"
+    )
+
+
+def test_prompt_harness_all_judges_abstained_returns_none_value(monkeypatch):
+    """W-3: When ALL run_eval calls return score=None, EvalScore.value is None
+    and metadata contains failure='all_judges_abstained'."""
+    bb = MagicMock()
+    bb.create_agent_task.return_value = "scratch-w3b"
+    bb.run_user_input.return_value = MagicMock(text="r", model="m", raw={})
+
+    def all_none(eval_input, config):
+        return EvalResult(
+            id="r1",
+            mode=EvalMode.JUDGE,
+            score=None,  # type: ignore[arg-type]
+            passed=False,
+            dimensions=EvalDimensions(0.0, 0.0, 0.0, HallucinationRisk.HIGH),
+            reasoning="abstain",
+        )
+
+    monkeypatch.setattr("llm_eval.optimizer.harness.run_eval", all_none)
+
+    h = PromptEvalHarness(
+        aut_bot_id="bot-1",
+        aut_model="m",
+        test_queries=["q1"],
+        judge_config=MagicMock(),
+        eval_criteria=[],
+        cost_estimator=_StubCostEstimator(),
+        bb_client=bb,
+        runs_per_query=2,
+    )
+    result = h.evaluate("variant")
+
+    assert result.value is None, (
+        f"When all judges abstain, value must be None, got {result.value}"
+    )
+    assert result.cb_cost == 0, f"cb_cost must be 0 on all-abstain, got {result.cb_cost}"
+    assert result.metadata.get("failure") == "all_judges_abstained", (
+        f"metadata['failure'] must be 'all_judges_abstained', got {result.metadata}"
+    )
+    assert result.metadata.get("unknown_count") == 2, (
+        f"unknown_count must equal runs_per_query × queries = 2, got {result.metadata}"
+    )
+    assert result.metadata.get("n_runs") == 0, (
+        f"n_runs must be 0 on all-abstain, got {result.metadata}"
+    )
+
+
+# ---------------------------------------------------------------------------
 # W-1 — runs_per_query field + nested loop (Spec §5.3)
 # ---------------------------------------------------------------------------
 
