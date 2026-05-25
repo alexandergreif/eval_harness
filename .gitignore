@@ -8,6 +8,14 @@ __pycache__/
 dist/
 *.egg-info/
 .coverage
+.coverage.*
+
+# Foundry Discipline (CLAUDE.md): agents are synced from spartan-forge,
+# never committed to this repo. Re-sync via `bun run sync.ts sync generic <path>`.
+.claude/
+
+# Local Streamlit workspace (separate from .streamlit/secrets.toml + cache below)
+.streamlit/
 
 # V0.2-SEC-10: Streamlit secrets and cache (never commit these)
 .streamlit/secrets.toml
